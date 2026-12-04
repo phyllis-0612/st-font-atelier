@@ -89,7 +89,8 @@ const COLOR_KEYS = COLOR_RULES.map((x) => x[0]);
 const Q_SUB = ['q_en', 'q_cn', 'q_jp1', 'q_jp2', 'q_guil'];
 const Q_MAP = { '"': 'en', '＂': 'en', '“': 'cn', '”': 'cn', '「': 'jp1', '『': 'jp2', '«': 'guil', '»': 'guil' };
 
-const TYPE_LABEL = { file: '本地文件', url: '字体链接', css: 'CSS 链接', local: '系统字体' };
+const TYPE_LABEL = { file: '本地文件', url: '字体链接', css: 'CSS 链接', csstext: '粘贴的 CSS', local: '系统字体' };
+const CSS_INLINE_MAX = 30000; // 超过这个长度的 CSS（通常内嵌了 base64 字体）存进 IndexedDB
 
 // ───────────────────────── 设置 ─────────────────────────
 const newLayer = () => ({ mode: 'unified', fonts: {}, colors: {} });
@@ -222,6 +223,26 @@ async function loadFont(f) {
         });
         document.fonts.load(`16px "${cssStr(f.family)}"`, '字Aa').catch(() => { });
         return link;
+    }
+    if (f.type === 'csstext') {
+        const css = f.cssInIdb ? await idb.get(f.id) : f.css;
+        if (!css) throw new Error('这个浏览器里没有这段 CSS，请点编辑重新粘贴，或删除后重新添加');
+        const el = document.createElement('style');
+        el.dataset.stf = f.id;
+        el.textContent = css;
+        const ready = new Promise((res) => { el.onload = res; el.onerror = res; setTimeout(res, 15000); });
+        document.head.append(el);
+        if (/@import/i.test(css)) await ready;
+        let got = [];
+        try { got = await document.fonts.load(`16px "${cssStr(f.family)}"`, '字Aa'); } catch {
+            el.remove();
+            throw new Error('字体文件下载失败，检查 CSS 里的链接');
+        }
+        if (!got.length) {
+            el.remove();
+            throw new Error(`CSS 里没有找到字体「${f.family}」，检查字体名是否和 font-family 一致`);
+        }
+        return el;
     }
     return null; // local：系统字体无需加载
 }
@@ -457,6 +478,73 @@ async function addUrl(url, typeHint, familyHint, name) {
     return true;
 }
 
+/** 只保留 @import 和 @font-face，<link> 标签转成 @import */
+function extractFontCss(text) {
+    text = String(text || '');
+    const links = [...text.matchAll(/<link\b[^>]*>/gi)]
+        .map((m) => m[0])
+        .filter((tag) => !/rel\s*=\s*["']?(preconnect|dns-prefetch|icon)/i.test(tag))
+        .map((tag) => tag.match(/href\s*=\s*["']([^"']+)["']/i)?.[1])
+        .filter(Boolean)
+        .map((href) => `@import url("${href.replace(/"/g, '%22')}");`);
+    const imports = [...text.matchAll(/@import\s+[^;]+;/gi)].map((m) => m[0]);
+    const facesCss = [...text.matchAll(/@font-face\s*\{[^}]*\}/gi)].map((m) => m[0]);
+    return [...links, ...imports, ...facesCss].join('\n');
+}
+const familiesIn = (css) => [...new Set([...String(css).matchAll(/font-family\s*:\s*(['"]?)([^;'"}]+?)\1\s*[;}]/gi)].map((m) => m[2].trim()))];
+const importUrls = (css) => [...String(css).matchAll(/@import\s+(?:url\()?\s*['"]?([^'")\s;]+)/gi)].map((m) => m[1]);
+
+async function detectFamilies(css) {
+    let fams = familiesIn(css);
+    if (!fams.length) {
+        for (const u of importUrls(css)) {
+            try { fams.push(...familiesIn(await (await fetch(u)).text())); } catch { /* 跨域读不到 */ }
+        }
+        fams = [...new Set(fams)];
+    }
+    return fams;
+}
+
+async function storeCss(f, css) {
+    if (css.length > CSS_INLINE_MAX) {
+        await idb.put(f.id, css);
+        f.cssInIdb = true;
+        f.size = css.length;
+        delete f.css;
+    } else {
+        if (f.cssInIdb) idb.del(f.id).catch(() => { });
+        f.css = css;
+        delete f.cssInIdb;
+        delete f.size;
+    }
+}
+
+async function addCssText(text, familyHint, name) {
+    const css = extractFontCss(text);
+    if (!css) { toast('warning', '没有找到 @font-face、@import 或 <link>，请粘贴字体的 CSS'); return false; }
+    const fams = await detectFamilies(css);
+    const family = (familyHint || '').trim() || fams[0];
+    if (!family) { toast('warning', '读不出字体名，请在「字体名」一栏填写 CSS 里的 font-family'); return false; }
+    const id = uid();
+    const f = { id, name: (name || '').trim() || family, type: 'csstext', family, added: Date.now() };
+    try {
+        await storeCss(f, css);
+        const el = await loadFont(f);
+        faces.set(id, Promise.resolve(el));
+    } catch (e) {
+        if (f.cssInIdb) idb.del(id).catch(() => { });
+        toast('error', `加载失败：${e?.message || e}`);
+        return false;
+    }
+    S().fonts.push(f);
+    save();
+    const others = fams.filter((x) => x !== family);
+    toast('success', `已添加「${f.name}」${others.length ? `。CSS 里还有 ${others.join('、')}，需要的话可以再粘贴一次并填写字体名` : ''}`);
+    renderLibrary();
+    renderStyle();
+    return true;
+}
+
 function addLocal(family) {
     family = (family || '').trim();
     if (!family) return false;
@@ -496,7 +584,7 @@ async function deleteFont(f) {
     const s = S();
     s.fonts = s.fonts.filter((x) => x.id !== f.id);
     unloadFont(f.id);
-    if (f.type === 'file') idb.del(f.id).catch(() => { });
+    if (f.type === 'file' || f.cssInIdb) idb.del(f.id).catch(() => { });
     save();
     apply();
     renderLibrary();
@@ -646,6 +734,7 @@ const PANEL_HTML = `
           </div>
           <div class="stf-addalt">
             <span class="stf-link" data-open="url"><i class="fa-solid fa-link"></i> 粘贴链接</span>
+            <span class="stf-link" data-open="paste"><i class="fa-solid fa-code"></i> 粘贴 CSS</span>
             <span class="stf-link" data-open="local"><i class="fa-solid fa-font"></i> 用系统字体</span>
           </div>
           <input type="file" id="stf-file" multiple hidden>
@@ -664,6 +753,17 @@ const PANEL_HTML = `
             <div class="stf-form-row stf-form-end">
               <span class="stf-link" data-close>取消</span>
               <div class="menu_button" id="stf-url-ok">添加字体</div>
+            </div>
+          </div>
+          <div class="stf-form" data-form="paste" hidden>
+            <textarea class="text_pole stf-css-input" id="stf-css" rows="5" spellcheck="false" placeholder="粘贴含 @font-face 或 @import 的 CSS，也可以直接粘贴网站给的 <link> 标签"></textarea>
+            <div class="stf-form-row">
+              <input class="text_pole" id="stf-css-family" placeholder="字体名（读不出时再填）">
+              <input class="text_pole" id="stf-css-name" placeholder="显示名称（可不填）">
+            </div>
+            <div class="stf-form-row stf-form-end">
+              <span class="stf-link" data-close>取消</span>
+              <div class="menu_button" id="stf-css-ok">添加字体</div>
             </div>
           </div>
           <div class="stf-form" data-form="local" hidden>
@@ -858,11 +958,14 @@ function renderLibrary() {
         const meta = TYPE_LABEL[f.type] + (f.size ? `，${fmtSize(f.size)}` : '');
         let more = '';
         if (open) {
-            const famEditable = f.type === 'css' || f.type === 'local';
+            const famEditable = f.type === 'css' || f.type === 'csstext' || f.type === 'local';
+            const cssEditable = f.type === 'csstext' && !f.cssInIdb;
             more = `<div class="stf-fmore">
                 <div class="stf-fuse">${use.length ? `用在${esc(use.join('、'))}` : '还没有用在任何地方'}</div>
                 <label class="stf-field"><span>显示名称</span><input class="text_pole" data-f="name" value="${esc(f.name)}"></label>
                 ${famEditable ? `<label class="stf-field"><span>字体名</span><input class="text_pole" data-f="family" value="${esc(f.family)}"></label>` : ''}
+                ${cssEditable ? `<label class="stf-field"><span>CSS</span><textarea class="text_pole stf-css-input" data-f="css" rows="5" spellcheck="false">${esc(f.css)}</textarea></label>` : ''}
+                ${f.cssInIdb ? `<div class="stf-furl">CSS 内嵌了字体文件（${fmtSize(f.size)}），存在这个浏览器里</div>` : ''}
                 ${f.url ? `<div class="stf-furl">${esc(f.url)}</div>` : ''}
                 <div class="stf-factions">
                   <span class="stf-link danger" data-act="del">删除</span>
@@ -1073,6 +1176,18 @@ function bindEvents() {
             }
         } finally { $b.removeClass('stf-busy').text('添加字体'); }
     });
+    $r.on('click', '#stf-css-ok', async function () {
+        const $b = $(this);
+        if ($b.hasClass('stf-busy')) return;
+        $b.addClass('stf-busy').text('正在加载…');
+        try {
+            const ok = await addCssText($('#stf-css').val(), $('#stf-css-family').val(), $('#stf-css-name').val());
+            if (ok) {
+                $('#stf-css, #stf-css-family, #stf-css-name').val('');
+                $b.closest('.stf-form').prop('hidden', true);
+            }
+        } finally { $b.removeClass('stf-busy').text('添加字体'); }
+    });
     $r.on('click', '#stf-local-ok', function () {
         if (addLocal($('#stf-local-family').val())) {
             $('#stf-local-family').val('');
@@ -1099,7 +1214,17 @@ function bindEvents() {
             const name = String($item.find('[data-f="name"]').val() || '').trim();
             const $fam = $item.find('[data-f="family"]');
             if (name) f.name = name;
+            const oldFamily = f.family;
             if ($fam.length && String($fam.val()).trim()) f.family = String($fam.val()).trim();
+            const $css = $item.find('[data-f="css"]');
+            let reload = f.family !== oldFamily && f.type === 'csstext';
+            if ($css.length && String($css.val()) !== f.css) {
+                const css = extractFontCss($css.val());
+                if (!css) { toast('warning', 'CSS 里没有 @font-face、@import 或 <link>'); return; }
+                await storeCss(f, css);
+                reload = true;
+            }
+            if (reload) unloadFont(f.id);
             openFont = null;
             save();
             apply();

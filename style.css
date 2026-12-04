@@ -192,13 +192,17 @@
 #stf-root .stf-drop i { font-size: 1.35em; color: var(--stf-accent); }
 #stf-root .stf-drop b { display: block; }
 #stf-root .stf-drop small { display: block; margin-top: 2px; color: var(--stf-muted); font-size: .8em; }
-#stf-root .stf-addalt { display: flex; gap: 20px; margin: -2px 4px 0; font-size: .9em; }
+#stf-root .stf-addalt { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: -2px 4px 0; font-size: .9em; }
 #stf-root .stf-addalt i { font-size: .9em; margin-right: 2px; }
 
 #stf-root .stf-form { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 12px; background: var(--stf-surface); }
 #stf-root .stf-form .text_pole, #stf-root .stf-fmore .text_pole { width: 100%; margin: 0; box-sizing: border-box; }
 #stf-root .stf-form-row { display: flex; align-items: center; gap: 8px; }
 #stf-root .stf-form-row > select { flex: 0 0 38%; }
+#stf-root .stf-css-input {
+    width: 100%; box-sizing: border-box; margin: 0; resize: vertical; min-height: 6em;
+    font-family: var(--monoFontFamily); font-size: .82em; line-height: 1.5; white-space: pre; overflow-wrap: normal;
+}
 #stf-root .stf-form-end { justify-content: flex-end; gap: 16px; }
 #stf-root .stf-form-end .menu_button, #stf-root .stf-factions .menu_button { margin: 0; padding: 5px 14px; }
 
