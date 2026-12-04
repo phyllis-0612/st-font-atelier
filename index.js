@@ -1,0 +1,1183 @@
+/**
+ * 字笺 · SillyTavern 字体与配色插件
+ * - 字体库：本地上传（存浏览器 IndexedDB）/ 字体文件链接 / CSS 链接 / 系统已装字体
+ * - 三层设置：全局 < 主题 < 角色(群聊)，上层只覆盖自己设过的项
+ * - 字体可统一设置，也可按区域分别设置
+ * - 正文各种包裹格式的颜色（斜体、粗体、各种引号……）
+ */
+
+const MODULE = 'st-font-atelier';
+const TITLE = '字笺';
+const LOG = '[字笺]';
+
+// ───────────────────────── 小工具 ─────────────────────────
+const getCtx = () => SillyTavern.getContext();
+const toast = (type, msg) => { try { globalThis.toastr?.[type]?.(msg, TITLE); } catch { /* ignore */ } };
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const fmtSize = (n) => (!n ? '' : n < 1048576 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1048576).toFixed(1)} MB`);
+const cssStr = (s) => String(s).replace(/["\\\n\r]/g, '');
+const save = () => getCtx().saveSettingsDebounced();
+
+function toHex(c) {
+    if (!c) return '';
+    c = String(c).trim();
+    if (c[0] === '#') {
+        if (c.length === 4) return '#' + [...c.slice(1)].map((x) => x + x).join('');
+        return c.slice(0, 7);
+    }
+    const m = c.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i);
+    if (!m) return '';
+    return '#' + m.slice(1, 4).map((v) => Math.round(+v).toString(16).padStart(2, '0')).join('');
+}
+const isColor = (c) => /^#[0-9a-f]{3,8}$/i.test(c) || /^(rgba?|hsla?)\([\d\s.,%deg/]+\)$/i.test(c);
+
+async function confirmBox(html) {
+    const c = getCtx();
+    if (c.callGenericPopup && c.POPUP_TYPE) {
+        const r = await c.callGenericPopup(html, c.POPUP_TYPE.CONFIRM);
+        return r === 1 || r === true;
+    }
+    return window.confirm(html.replace(/<[^>]+>/g, ''));
+}
+
+// ───────────────────────── 定义 ─────────────────────────
+const AREAS = [
+    { key: 'ui', label: '全局 / 界面', hint: '没单独设的区域都跟随它' },
+    { key: 'chat', label: '聊天正文' },
+    { key: 'name', label: '角色名' },
+    { key: 'input', label: '输入框' },
+    { key: 'reasoning', label: '思维链' },
+    { key: 'code', label: '代码', hint: '代码块与行内代码' },
+];
+const UNIFIED_AREAS = ['ui', 'chat', 'name', 'input', 'reasoning'];
+
+const C = '#chat .mes_text';
+const P = '.stf-preview';
+const both = (s) => `${C} ${s}, ${P} ${s}`;
+
+const FONT_RULES = {
+    chat: `${C}, #chat .edit_textarea, ${P}`,
+    name: `#chat .mes .name_text, ${P} .name_text`,
+    input: '#send_textarea',
+    reasoning: `#chat .mes_reasoning, ${P} .stf-reason`,
+};
+
+// 顺序即 CSS 输出顺序：后面的更具体，覆盖前面的
+const COLOR_RULES = [
+    ['text', `${C}, ${P}`],
+    ['text_user', `#chat .mes[is_user="true"] .mes_text, ${P} .stf-user`],
+    ['name', `#chat .mes .name_text, ${P} .name_text`],
+    ['reasoning', `#chat .mes_reasoning, ${P} .stf-reason`],
+    ['em', [both('em'), both('i')].join(', ')],
+    ['strong', [both('strong'), both('b')].join(', ')],
+    ['emstrong', ['em strong', 'strong em', 'i b', 'b i', 'em b', 'b em', 'i strong', 'strong i'].map(both).join(', ')],
+    ['u', both('u')],
+    ['del', [both('del'), both('s')].join(', ')],
+    ['code', both(':not(pre) > code')],
+    ['blockquote', both('blockquote')],
+    ['heading', ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'].map(both).join(', ')],
+    ['link', both('a')],
+    ['q', both('q')],
+    ['q_en', both('q[data-stf-q="en"]')],
+    ['q_cn', both('q[data-stf-q="cn"]')],
+    ['q_jp1', both('q[data-stf-q="jp1"]')],
+    ['q_jp2', both('q[data-stf-q="jp2"]')],
+    ['q_guil', both('q[data-stf-q="guil"]')],
+];
+const COLOR_KEYS = COLOR_RULES.map((x) => x[0]);
+const Q_SUB = ['q_en', 'q_cn', 'q_jp1', 'q_jp2', 'q_guil'];
+const Q_MAP = { '"': 'en', '＂': 'en', '“': 'cn', '”': 'cn', '「': 'jp1', '『': 'jp2', '«': 'guil', '»': 'guil' };
+
+const TYPE_LABEL = { file: '本地文件', url: '字体链接', css: 'CSS 链接', local: '系统字体' };
+
+// ───────────────────────── 设置 ─────────────────────────
+const newLayer = () => ({ mode: 'unified', fonts: {}, colors: {} });
+
+function S() {
+    const es = getCtx().extensionSettings;
+    if (!es[MODULE]) es[MODULE] = { enabled: true, fonts: [], layers: {} };
+    const s = es[MODULE];
+    if (s.enabled === undefined) s.enabled = true;
+    if (!Array.isArray(s.fonts)) s.fonts = [];
+    s.layers ??= {};
+    s.layers.global ??= newLayer();
+    s.layers.themes ??= {};
+    s.layers.chars ??= {};
+    return s;
+}
+const fontById = (id) => S().fonts.find((f) => f.id === id);
+
+function currentTheme() {
+    const v = $('#themes').val();
+    if (v) return String(v);
+    return String(getCtx().powerUserSettings?.theme || '');
+}
+
+function currentChar() {
+    const c = getCtx();
+    if (c.groupId) {
+        const g = (c.groups || []).find((x) => String(x.id) === String(c.groupId));
+        return { key: `group:${c.groupId}`, name: g?.name || '群聊', group: true };
+    }
+    const id = c.characterId;
+    if (id !== undefined && id !== null && id !== '' && c.characters?.[id]) {
+        const ch = c.characters[id];
+        return { key: ch.avatar, name: ch.name };
+    }
+    return null;
+}
+
+function activeLayers() {
+    const s = S();
+    const out = [];
+    const ch = currentChar();
+    if (ch && s.layers.chars[ch.key]) out.push({ kind: 'char', key: ch.key, L: s.layers.chars[ch.key] });
+    const th = currentTheme();
+    if (th && s.layers.themes[th]) out.push({ kind: 'theme', key: th, L: s.layers.themes[th] });
+    out.push({ kind: 'global', key: null, L: s.layers.global });
+    return out;
+}
+
+function layerFont(L, area) {
+    if (!L) return undefined;
+    const f = L.fonts || {};
+    if (L.mode === 'split') return f[area] || undefined;
+    if (area === 'code') return undefined;
+    return f.all || undefined;
+}
+
+/** layers: 从高到低 */
+function resolve(layers) {
+    const fonts = {}, colors = {};
+    for (const a of AREAS) {
+        for (const L of layers) {
+            const v = layerFont(L, a.key);
+            if (v) { fonts[a.key] = v; break; }
+        }
+    }
+    for (const k of COLOR_KEYS) {
+        for (const L of layers) {
+            const v = L?.colors?.[k];
+            if (v) { colors[k] = v; break; }
+        }
+    }
+    return { fonts, colors };
+}
+
+// ───────────────────────── 字体存储（IndexedDB）─────────────────────────
+const idb = (() => {
+    let dbp;
+    const open = () => dbp ??= new Promise((res, rej) => {
+        const r = indexedDB.open(MODULE, 1);
+        r.onupgradeneeded = () => r.result.createObjectStore('fonts');
+        r.onsuccess = () => res(r.result);
+        r.onerror = () => { dbp = null; rej(r.error); };
+    });
+    const tx = async (mode, fn) => {
+        const db = await open();
+        return new Promise((res, rej) => {
+            const t = db.transaction('fonts', mode);
+            const req = fn(t.objectStore('fonts'));
+            t.oncomplete = () => res(req?.result);
+            t.onerror = () => rej(t.error);
+            t.onabort = () => rej(t.error);
+        });
+    };
+    return {
+        get: (k) => tx('readonly', (s) => s.get(k)),
+        put: (k, v) => tx('readwrite', (s) => s.put(v, k)),
+        del: (k) => tx('readwrite', (s) => s.delete(k)),
+    };
+})();
+
+// ───────────────────────── 字体加载 ─────────────────────────
+const faces = new Map();   // id -> Promise<FontFace | HTMLLinkElement | null>
+const failed = new Map();  // id -> 错误信息（本次会话内不再自动重试）
+
+async function loadFont(f) {
+    if (f.type === 'file') {
+        const buf = await idb.get(f.id);
+        if (!buf) throw new Error('这个浏览器里没有该字体文件，请点编辑→替换文件重新上传');
+        const face = new FontFace(f.family, buf, { display: 'swap' });
+        await face.load();
+        document.fonts.add(face);
+        return face;
+    }
+    if (f.type === 'url') {
+        const face = new FontFace(f.family, `url("${f.url.replace(/"/g, '%22')}")`, { display: 'swap' });
+        await face.load();
+        document.fonts.add(face);
+        return face;
+    }
+    if (f.type === 'css') {
+        const link = await new Promise((res, rej) => {
+            const l = document.createElement('link');
+            l.rel = 'stylesheet';
+            l.href = f.url;
+            l.dataset.stf = f.id;
+            l.onload = () => res(l);
+            l.onerror = () => { l.remove(); rej(new Error('样式表加载失败')); };
+            document.head.append(l);
+        });
+        document.fonts.load(`16px "${cssStr(f.family)}"`, '字Aa').catch(() => { });
+        return link;
+    }
+    return null; // local：系统字体无需加载
+}
+
+function ensureFont(f) {
+    if (faces.has(f.id)) return faces.get(f.id);
+    if (failed.has(f.id)) return Promise.resolve(null);
+    const p = loadFont(f);
+    faces.set(f.id, p);
+    p.catch((e) => {
+        faces.delete(f.id);
+        const msg = e?.message || String(e);
+        failed.set(f.id, msg);
+        console.warn(LOG, f.name, e);
+        toast('warning', `「${f.name}」加载失败：${msg}`);
+        if (isTab('library')) renderLibrary();
+    });
+    return p;
+}
+
+function unloadFont(id) {
+    const p = faces.get(id);
+    faces.delete(id);
+    failed.delete(id);
+    p?.then((x) => {
+        if (x instanceof FontFace) document.fonts.delete(x);
+        else x?.remove?.();
+    }).catch(() => { });
+}
+
+// ───────────────────────── 应用样式 ─────────────────────────
+let DEF_MAIN = '"Noto Sans", "Noto Color Emoji", sans-serif';
+let DEF_MONO = '"Noto Sans Mono", "Courier New", Consolas, monospace';
+let styleEl = null;
+let lastCSS = null;
+let quoteObserver = null;
+
+function captureDefaults() {
+    const cs = getComputedStyle(document.documentElement);
+    DEF_MAIN = cs.getPropertyValue('--mainFontFamily').trim() || DEF_MAIN;
+    DEF_MONO = cs.getPropertyValue('--monoFontFamily').trim() || DEF_MONO;
+}
+
+function stackOf(id, mono = false) {
+    const fallback = mono ? DEF_MONO : DEF_MAIN;
+    if (id === '__default') return fallback;
+    const f = fontById(id);
+    if (!f) return null;
+    return `"${cssStr(f.family)}", ${fallback}`;
+}
+
+function buildCSS(eff) {
+    let css = '';
+    const { fonts, colors } = eff;
+    const ui = fonts.ui && fonts.ui !== '__default' ? stackOf(fonts.ui) : null;
+    if (ui) css += `:root{--mainFontFamily:${ui} !important}body{font-family:${ui} !important}\n`;
+    for (const area of ['chat', 'name', 'input', 'reasoning']) {
+        const v = fonts[area];
+        if (!v) continue;
+        if (v === '__default' && !ui) continue; // 本来就是默认
+        const stack = stackOf(v);
+        if (stack) css += `${FONT_RULES[area]}{font-family:${stack} !important}\n`;
+    }
+    if (fonts.code && fonts.code !== '__default') {
+        const stack = stackOf(fonts.code, true);
+        if (stack) css += `:root{--monoFontFamily:${stack} !important}\n`;
+    }
+    for (const [k, sel] of COLOR_RULES) {
+        const c = colors[k];
+        if (c && isColor(c)) css += `${sel}{color:${c}}\n`;
+    }
+    return css;
+}
+
+function tagQuotes(root) {
+    if (!root?.querySelectorAll) return;
+    root.querySelectorAll('q:not([data-stf-q])').forEach((q) => {
+        const ch = (q.textContent || '').trim()[0];
+        q.dataset.stfQ = Q_MAP[ch] || 'other';
+    });
+}
+
+function setQuoteObserver(on) {
+    if (on && !quoteObserver) {
+        const chat = document.getElementById('chat');
+        if (!chat) return;
+        tagQuotes(chat);
+        quoteObserver = new MutationObserver((muts) => {
+            for (const m of muts) {
+                for (const n of m.addedNodes) {
+                    if (n.nodeType !== 1) continue;
+                    if (n.tagName === 'Q') tagQuotes(n.parentNode);
+                    else tagQuotes(n);
+                }
+            }
+        });
+        quoteObserver.observe(chat, { childList: true, subtree: true });
+    } else if (!on && quoteObserver) {
+        quoteObserver.disconnect();
+        quoteObserver = null;
+    }
+}
+
+function apply() {
+    const s = S();
+    let css = '';
+    let eff = { fonts: {}, colors: {} };
+    if (s.enabled) {
+        eff = resolve(activeLayers().map((x) => x.L));
+        css = buildCSS(eff);
+        for (const id of new Set(Object.values(eff.fonts))) {
+            const f = fontById(id);
+            if (f) ensureFont(f);
+        }
+    }
+    if (!styleEl) {
+        styleEl = document.createElement('style');
+        styleEl.id = 'stf-style';
+        document.head.append(styleEl);
+    }
+    if (css !== lastCSS) {
+        styleEl.textContent = css;
+        lastCSS = css;
+    }
+    setQuoteObserver(s.enabled && Q_SUB.some((k) => eff.colors[k]));
+    renderStatus();
+}
+
+// ───────────────────────── 字体库操作 ─────────────────────────
+async function requestPersist() {
+    try { await navigator.storage?.persist?.(); } catch { /* ignore */ }
+}
+
+async function readFontFile(file) {
+    const buf = await file.arrayBuffer();
+    const testFamily = `STF-test-${uid()}`;
+    const face = new FontFace(testFamily, buf);
+    await face.load(); // 不是有效字体会抛错
+    return buf;
+}
+
+async function addFiles(files) {
+    let added = 0;
+    for (const file of files) {
+        if (file.size > 40 * 1048576) toast('info', `「${file.name}」有 ${fmtSize(file.size)}，较大，加载会慢一些`);
+        let buf;
+        try { buf = await readFontFile(file); } catch {
+            toast('error', `「${file.name}」不是可用的字体文件（支持 ttf / otf / woff / woff2）`);
+            continue;
+        }
+        const id = uid();
+        try { await idb.put(id, buf); } catch (e) {
+            toast('error', `保存「${file.name}」失败：${e?.message || e}`);
+            continue;
+        }
+        S().fonts.push({
+            id,
+            name: file.name.replace(/\.[^.]+$/, ''),
+            type: 'file',
+            family: `STF-${id}`,
+            size: file.size,
+            added: Date.now(),
+        });
+        added++;
+    }
+    if (added) {
+        save();
+        requestPersist();
+        toast('success', `已添加 ${added} 个字体`);
+        renderLibrary();
+        renderStyle();
+    }
+}
+
+async function replaceFile(f, file) {
+    let buf;
+    try { buf = await readFontFile(file); } catch {
+        toast('error', '不是可用的字体文件');
+        return;
+    }
+    await idb.put(f.id, buf);
+    unloadFont(f.id);
+    f.size = file.size;
+    save();
+    apply();
+    renderLibrary();
+    toast('success', `「${f.name}」已替换`);
+}
+
+async function addUrl(url, typeHint, familyHint, name) {
+    url = (url || '').trim();
+    if (!/^https?:\/\//i.test(url)) { toast('warning', '请填写 http(s) 开头的链接'); return false; }
+    let type = typeHint;
+    if (type === 'auto') {
+        if (/\.css(\?|#|$)/i.test(url) || /\/css2?\?family=/i.test(url)) type = 'css';
+        else if (/\.(woff2?|ttf|otf)(\?|#|$)/i.test(url)) type = 'url';
+        else {
+            try {
+                const r = await fetch(url);
+                type = (r.headers.get('content-type') || '').includes('css') ? 'css' : 'url';
+            } catch { type = 'url'; }
+        }
+    }
+    const id = uid();
+    let family = (familyHint || '').trim();
+    if (type === 'css' && !family) {
+        try {
+            const txt = await (await fetch(url)).text();
+            const fams = [...txt.matchAll(/font-family\s*:\s*['"]?([^;'"}]+?)['"]?\s*[;}]/gi)].map((m) => m[1].trim());
+            family = fams[0] || '';
+        } catch { /* 跨域读不到 */ }
+        if (!family) {
+            toast('warning', '没能自动读出字体名，请在「font-family」一栏填写 CSS 里的字体名');
+            return false;
+        }
+    }
+    if (type === 'url') family = `STF-${id}`;
+    let fileName = '';
+    try { fileName = decodeURIComponent(new URL(url).pathname.split('/').pop() || '').replace(/\.[^.]+$/, ''); } catch { /* ignore */ }
+    const f = { id, name: (name || '').trim() || (type === 'css' ? family : fileName || '链接字体'), type, url, family, added: Date.now() };
+    try {
+        const loaded = await loadFont(f);
+        faces.set(id, Promise.resolve(loaded));
+    } catch (e) {
+        toast('error', `加载失败：${e?.message || e}。链接可能失效，或者对方不允许跨域使用`);
+        return false;
+    }
+    S().fonts.push(f);
+    save();
+    toast('success', `已添加「${f.name}」`);
+    renderLibrary();
+    renderStyle();
+    return true;
+}
+
+function addLocal(family) {
+    family = (family || '').trim();
+    if (!family) return false;
+    S().fonts.push({ id: uid(), name: family, type: 'local', family, added: Date.now() });
+    save();
+    renderLibrary();
+    renderStyle();
+    return true;
+}
+
+function layerFontRefs(L) {
+    if (!L) return [];
+    const f = L.fonts || {};
+    return L.mode === 'split' ? AREAS.map((a) => f[a.key]) : [f.all];
+}
+
+function allLayerEntries() {
+    const s = S();
+    const out = [{ kind: 'global', key: null, L: s.layers.global, label: '全局' }];
+    for (const [k, L] of Object.entries(s.layers.themes)) out.push({ kind: 'theme', key: k, L, label: `主题「${k}」` });
+    for (const [k, L] of Object.entries(s.layers.chars)) out.push({ kind: 'char', key: k, L, label: `${k.startsWith('group:') ? '群聊' : '角色'}「${L.name || k}」` });
+    return out;
+}
+
+function usageOf(id) {
+    return allLayerEntries().filter((e) => layerFontRefs(e.L).includes(id)).map((e) => e.label);
+}
+
+async function deleteFont(f) {
+    const use = usageOf(f.id);
+    const ok = await confirmBox(`删除字体「${esc(f.name)}」？${use.length ? `<br><small>正在用于：${esc(use.join('、'))}，删除后这些地方会改为继承。</small>` : ''}`);
+    if (!ok) return;
+    for (const e of allLayerEntries()) {
+        const fonts = e.L.fonts || {};
+        for (const k of Object.keys(fonts)) if (fonts[k] === f.id) delete fonts[k];
+    }
+    const s = S();
+    s.fonts = s.fonts.filter((x) => x.id !== f.id);
+    unloadFont(f.id);
+    if (f.type === 'file') idb.del(f.id).catch(() => { });
+    save();
+    apply();
+    renderLibrary();
+    renderStyle();
+}
+
+// ───────────────────────── 编辑目标（哪一层）─────────────────────────
+const edit = { kind: 'global', key: null };
+
+function targetKey() {
+    if (edit.kind === 'global') return null;
+    if (edit.key) return edit.key;
+    if (edit.kind === 'theme') return currentTheme() || null;
+    return currentChar()?.key || null;
+}
+function bagOf(kind) {
+    const s = S();
+    return kind === 'theme' ? s.layers.themes : s.layers.chars;
+}
+function targetLayer(create = false) {
+    if (edit.kind === 'global') return S().layers.global;
+    const key = targetKey();
+    if (!key) return null;
+    const bag = bagOf(edit.kind);
+    if (!bag[key] && create) {
+        bag[key] = newLayer();
+        if (edit.kind === 'char') bag[key].name = currentChar()?.name || key;
+    }
+    return bag[key] || null;
+}
+function belowLayers() {
+    const s = S();
+    if (edit.kind === 'global') return [];
+    if (edit.kind === 'theme') return [s.layers.global];
+    const th = currentTheme();
+    return [th && s.layers.themes[th], s.layers.global].filter(Boolean);
+}
+function isEditingCurrent() {
+    if (edit.kind === 'global' || !edit.key) return true;
+    return edit.kind === 'theme' ? edit.key === currentTheme() : edit.key === currentChar()?.key;
+}
+function layerLabel(kind, key) {
+    if (kind === 'global') return '全局';
+    if (kind === 'theme') return `主题「${key}」`;
+    const L = S().layers.chars[key];
+    const cur = currentChar();
+    const name = L?.name || (cur?.key === key ? cur.name : key);
+    return `${String(key).startsWith('group:') ? '群聊' : '角色'}「${name}」`;
+}
+
+// ───────────────────────── 界面 ─────────────────────────
+const COLOR_UI = [
+    {
+        title: '正文', rows: [
+            ['text', '<span>正文</span>', ''],
+            ['text_user', '<span class="stf-user">用户消息</span>', ''],
+            ['name', '<span class="name_text">角色名</span>', ''],
+            ['reasoning', '<span class="stf-reason">思维链</span>', ''],
+        ],
+    },
+    {
+        title: '格式', rows: [
+            ['em', '<em>斜体</em>', '*文字*'],
+            ['strong', '<strong>粗体</strong>', '**文字**'],
+            ['emstrong', '<em><strong>粗斜体</strong></em>', '***文字***'],
+            ['u', '<u>下划线</u>', '__文字__'],
+            ['del', '<del>删除线</del>', '~~文字~~'],
+            ['code', '<code>行内代码</code>', '`文字`'],
+            ['blockquote', '<blockquote>引用块</blockquote>', '> 文字'],
+            ['heading', '<h4>标题</h4>', '# 文字'],
+            ['link', '<a>链接</a>', ''],
+        ],
+    },
+    {
+        title: '引号', rows: [
+            ['q', '<q>引号</q>', '所有种类'],
+        ],
+        sub: [
+            ['q_en', '<q data-stf-q="en">英文引号</q>', '"…" ＂…＂'],
+            ['q_cn', '<q data-stf-q="cn">中文引号</q>', '“…”'],
+            ['q_jp1', '<q data-stf-q="jp1">直角引号</q>', '「…」'],
+            ['q_jp2', '<q data-stf-q="jp2">双直角引号</q>', '『…』'],
+            ['q_guil', '<q data-stf-q="guil">法式引号</q>', '«…»'],
+        ],
+    },
+];
+
+const SPECIMEN = '落霞与孤鹜齐飞<small>Aa Bb Cc 0123456789</small>';
+
+const PAPER_HTML = `
+<div class="stf-paper stf-preview" aria-label="效果预览">
+  <p class="stf-pv-name"><span class="name_text">沈砚</span></p>
+  <p class="stf-reason">（她在犹豫要不要开口）</p>
+  <p>窗外落着雨。<em>她把伞收拢，靠在门边。</em><q data-stf-q="en">"你来晚了。"</q></p>
+  <p><q data-stf-q="cn">“路上堵车。”</q><strong>她挑了挑眉</strong>，<em><strong>没再追问</strong></em>。</p>
+  <p><q data-stf-q="jp1">「下次早点。」</q><q data-stf-q="jp2">『知道了。』</q><q data-stf-q="guil">«Bonsoir»</q></p>
+  <p><u>下划线</u>　<del>删除线</del>　<code>code</code>　<a>链接</a></p>
+  <blockquote>引用块里的一句话</blockquote>
+  <p class="stf-user">我带了你爱吃的点心。</p>
+</div>`;
+
+const PANEL_HTML = `
+<div id="stf-root" class="stf">
+  <div class="inline-drawer">
+    <div class="inline-drawer-toggle inline-drawer-header">
+      <div class="stf-head-title"><b>字笺</b><small>字体与配色</small></div>
+      <div class="stf-head-right">
+        <label class="stf-switch" id="stf-enabled-wrap" title="启用或停用字笺"><input type="checkbox" id="stf-enabled"><span class="stf-switch-track"></span></label>
+        <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+      </div>
+    </div>
+    <div class="inline-drawer-content">
+      <div class="stf-body">
+        <div class="stf-off-note" hidden>字笺已停用，酒馆按原样显示。</div>
+
+        <nav class="stf-tabs">
+          <div class="stf-tab active" data-tab="font">字体</div>
+          <div class="stf-tab" data-tab="color">颜色</div>
+          <div class="stf-tab" data-tab="library">字体库<span class="stf-count"></span></div>
+          <div class="stf-tab" data-tab="bind">绑定</div>
+        </nav>
+
+        <div id="stf-shared">
+          <div class="stf-chips" id="stf-chips"></div>
+          <div id="stf-scope-note"></div>
+          <div id="stf-editor">
+            ${PAPER_HTML}
+            <section class="stf-pane" data-pane="font">
+              <div class="stf-seg" id="stf-mode">
+                <div data-mode="unified">统一字体</div>
+                <div data-mode="split">分区设置</div>
+              </div>
+              <div id="stf-fonts"></div>
+              <p class="stf-note" id="stf-font-note"></p>
+            </section>
+            <section class="stf-pane" data-pane="color" hidden>
+              <div id="stf-colors"></div>
+              <p class="stf-note">空心圆是没有单独设置的颜色，显示的是正在沿用的颜色。点圆圈就能改。<span class="stf-link danger" id="stf-colors-reset">清除这一层的所有颜色</span></p>
+            </section>
+          </div>
+        </div>
+
+        <section class="stf-pane" data-pane="library" hidden>
+          <div class="stf-drop" id="stf-add-file" role="button" tabindex="0">
+            <i class="fa-solid fa-arrow-up-from-bracket"></i>
+            <div><b>上传字体文件</b><small>ttf、otf、woff、woff2，可以一次选多个</small></div>
+          </div>
+          <div class="stf-addalt">
+            <span class="stf-link" data-open="url"><i class="fa-solid fa-link"></i> 粘贴链接</span>
+            <span class="stf-link" data-open="local"><i class="fa-solid fa-font"></i> 用系统字体</span>
+          </div>
+          <input type="file" id="stf-file" multiple hidden>
+          <input type="file" id="stf-file-replace" hidden>
+          <div class="stf-form" data-form="url" hidden>
+            <input class="text_pole" id="stf-url" placeholder="字体文件或 CSS 的链接，https:// 开头">
+            <div class="stf-form-row">
+              <select class="text_pole" id="stf-url-type">
+                <option value="auto">自动判断</option>
+                <option value="url">字体文件</option>
+                <option value="css">CSS 样式表</option>
+              </select>
+              <input class="text_pole" id="stf-url-family" placeholder="字体名（读不出时再填）">
+            </div>
+            <input class="text_pole" id="stf-url-name" placeholder="显示名称（可不填）">
+            <div class="stf-form-row stf-form-end">
+              <span class="stf-link" data-close>取消</span>
+              <div class="menu_button" id="stf-url-ok">添加字体</div>
+            </div>
+          </div>
+          <div class="stf-form" data-form="local" hidden>
+            <input class="text_pole" id="stf-local-family" placeholder="设备上已安装的字体名，比如 LXGW WenKai">
+            <div class="stf-form-row stf-form-end">
+              <span class="stf-link" data-close>取消</span>
+              <div class="menu_button" id="stf-local-ok">添加字体</div>
+            </div>
+          </div>
+          <div id="stf-font-list"></div>
+          <p class="stf-note" id="stf-storage"></p>
+        </section>
+
+        <section class="stf-pane" data-pane="bind" hidden>
+          <div class="stf-glabel">主题</div>
+          <div class="stf-group" id="stf-bind-themes"></div>
+          <div class="stf-glabel">角色与群聊</div>
+          <div class="stf-group" id="stf-bind-chars"></div>
+          <p class="stf-note">同时满足时，角色的设置优先于主题，主题优先于全局。每一层只改它设过的项，其余沿用下一层。</p>
+        </section>
+      </div>
+    </div>
+  </div>
+</div>`;
+
+let currentTab = 'font';
+const isTab = (t) => currentTab === t;
+let replaceTarget = null;
+let openFont = null;
+let qSplitOpen = false;
+
+function renderStatus() {
+    const on = S().enabled;
+    $('#stf-root').toggleClass('stf-off', !on);
+    $('#stf-root .stf-off-note').prop('hidden', on);
+}
+
+function fontName(id) {
+    if (!id || id === '__default') return '酒馆默认';
+    return fontById(id)?.name || '酒馆默认';
+}
+
+function hasLayer(kind, key) {
+    if (!key) return false;
+    return !!bagOf(kind)[key];
+}
+
+function renderChips() {
+    const th = currentTheme();
+    const ch = currentChar();
+    const thKey = edit.kind === 'theme' && edit.key ? edit.key : th;
+    const chKey = edit.kind === 'char' && edit.key ? edit.key : ch?.key;
+    const chName = edit.kind === 'char' && edit.key ? (S().layers.chars[edit.key]?.name || edit.key) : ch?.name;
+    const chip = (kind, prefix, label, has, dim) => `<div class="stf-chip${edit.kind === kind ? ' active' : ''}${has ? ' has' : ''}${dim ? ' dim' : ''}" data-layer="${kind}" role="button" tabindex="0">${prefix ? `<small>${prefix}</small>` : ''}<span>${esc(label)}</span></div>`;
+    $('#stf-chips').html(
+        chip('global', '', '全局', false, false)
+        + chip('theme', '主题', thKey || '未知', hasLayer('theme', thKey), !thKey)
+        + chip('char', chKey?.startsWith?.('group:') ? '群聊' : '角色', chName || '未打开聊天', hasLayer('char', chKey), !chKey),
+    );
+}
+
+function renderScope() {
+    const key = targetKey();
+    const L = targetLayer();
+    const kindWord = edit.kind === 'theme' ? '主题' : String(key || '').startsWith('group:') ? '群聊' : '角色';
+    let html = '';
+    if (edit.kind === 'global') {
+        html = '<p class="stf-scope-line">基础设置。主题和角色没有单独设置的项，都用这里的。</p>';
+    } else if (!key) {
+        html = `<p class="stf-scope-line">${edit.kind === 'theme' ? '读取不到当前主题。' : '先打开一个角色或群聊，才能给它单独设置。'}</p>`;
+    } else if (!L) {
+        const name = edit.kind === 'theme' ? key : (currentChar()?.name || key);
+        html = `<div class="stf-empty">
+            <b>「${esc(name)}」还没有单独的设置</b>
+            <span>${edit.kind === 'theme' ? '创建后，切到这个主题时自动换上；没设的项沿用全局。' : `创建后，和「${esc(name)}」聊天时自动换上；没设的项沿用主题和全局。`}</span>
+            <div class="menu_button" id="stf-create"><i class="fa-solid fa-plus"></i> 为这个${kindWord}单独设置</div></div>`;
+    } else {
+        const where = edit.kind === 'theme' ? '切到这个主题时生效' : `和「${esc(L.name || key)}」聊天时生效`;
+        html = `<p class="stf-scope-line">${isEditingCurrent() ? '' : `<span class="stf-tag warn">不是当前${kindWord}</span> `}${where}，没设的项沿用下一层。<span class="stf-link danger" id="stf-unbind">取消单独设置</span></p>`;
+    }
+    $('#stf-scope-note').html(html);
+    $('#stf-editor').prop('hidden', !L);
+    return L;
+}
+
+function renderStyle() {
+    if (!$('#stf-chips').length) return;
+    renderChips();
+    const L = renderScope();
+    if (!L) return;
+    renderFonts(L);
+    renderColors(L);
+}
+
+function renderFonts(L) {
+    const s = S();
+    const isGlobal = edit.kind === 'global';
+    const mode = L.mode === 'split' ? 'split' : 'unified';
+    $('#stf-mode [data-mode]').each(function () { $(this).toggleClass('active', this.dataset.mode === mode); });
+    const inh = resolve(belowLayers()).fonts;
+    const LABELS = { ui: '界面', chat: '聊天正文', name: '角色名', input: '输入框', reasoning: '思维链', code: '代码' };
+    const rows = mode === 'unified'
+        ? [{ key: 'all', label: '全部文字', inherit: inh.ui }]
+        : AREAS.map((a) => ({ key: a.key, label: LABELS[a.key], inherit: inh[a.key] || (a.key !== 'code' ? inh.ui : undefined) }));
+
+    if (!s.fonts.length) {
+        $('#stf-fonts').html('<div class="stf-empty"><b>字体库还是空的</b><span>先上传或添加一个字体，再回来选择。</span><div class="menu_button" data-goto="library">去添加字体</div></div>');
+        $('#stf-font-note').text('');
+        return;
+    }
+    const fontOpts = s.fonts.map((f) => `<option value="${esc(f.id)}">${esc(f.name)}</option>`).join('');
+    const html = rows.map((r) => {
+        const opts = (isGlobal ? '<option value="">酒馆默认</option>'
+            : `<option value="">沿用（${esc(fontName(r.inherit))}）</option><option value="__default">酒馆默认</option>`) + fontOpts;
+        return `<div class="stf-frow"><span class="stf-flabel">${r.label}</span>
+            <div class="stf-fpick"><select class="stf-font-sel" data-area="${r.key}" data-inherit="${esc(r.inherit || '')}">${opts}</select><i class="fa-solid fa-chevron-down"></i></div></div>`;
+    }).join('');
+    const $box = $('#stf-fonts').html(`<div class="stf-group">${html}</div>`);
+    $box.find('.stf-font-sel').each(function () {
+        const v = (L.fonts || {})[this.dataset.area] || '';
+        $(this).val(v);
+        if ($(this).val() === null) $(this).val('');
+        styleFontSelect(this);
+    });
+    $('#stf-font-note').text(mode === 'unified'
+        ? '界面、正文、角色名、输入框和思维链都用这个字体，代码保持等宽字体。'
+        : '没有单独设置的区域跟随「界面」。');
+}
+
+/** 让下拉框里的字体名用它自己的字体显示 */
+function styleFontSelect(el) {
+    const id = el.value || el.dataset.inherit;
+    const stack = id && id !== '__default' ? stackOf(id, el.dataset.area === 'code') : null;
+    el.style.fontFamily = stack || '';
+}
+
+/** 没设颜色时，这一项实际跟着谁 */
+function fallbackText(L, inh, key) {
+    if (inh[key]) return '沿用';
+    const parent = key.startsWith('q_') ? 'q' : key === 'text_user' ? 'text' : null;
+    if (parent && (L.colors?.[parent] || inh[parent])) return parent === 'q' ? '跟随引号' : '跟随正文';
+    return '主题色';
+}
+
+function colorRow(L, inh, isGlobal, [key, label, syntax]) {
+    const own = L.colors?.[key];
+    const shown = toHex(own || inh[key]);
+    return `<div class="stf-crow${own ? ' is-set' : ''}" data-key="${key}">
+        <div class="stf-clabel stf-preview">${label}</div>
+        ${syntax ? `<span class="stf-syntax">${esc(syntax)}</span>` : ''}
+        <span class="stf-cstate">${fallbackText(L, inh, key)}</span>
+        <span class="stf-creset fa-solid fa-rotate-left" role="button" title="改回${inh[key] ? '沿用' : '主题色'}"></span>
+        <label class="stf-swatch" style="--c:${shown || 'transparent'}"${shown ? '' : ' data-auto="1"'}>
+          <input type="color" class="stf-color" value="${shown || '#888888'}" aria-label="颜色"></label></div>`;
+}
+
+function renderColors(L) {
+    const inh = resolve(belowLayers()).colors;
+    const isGlobal = edit.kind === 'global';
+    let html = '';
+    for (const g of COLOR_UI) {
+        html += `<div class="stf-glabel">${g.title}</div><div class="stf-group">${g.rows.map((r) => colorRow(L, inh, isGlobal, r)).join('')}`;
+        if (g.sub) {
+            const on = qSplitOpen || g.sub.some(([k]) => L.colors?.[k]);
+            html += `<div class="stf-crow stf-toggle-row"><span>按引号种类分开设置</span>
+                <label class="stf-switch"><input type="checkbox" id="stf-qsplit"${on ? ' checked' : ''}><span class="stf-switch-track"></span></label></div>`;
+            if (on) html += g.sub.map((r) => colorRow(L, inh, isGlobal, r)).join('');
+        }
+        html += '</div>';
+    }
+    const $box = $('#stf-colors').html(html);
+    // 没有任何一层设过的颜色：显示当前实际看到的颜色
+    $box.find('.stf-swatch[data-auto]').each(function () {
+        const el = this.closest('.stf-crow').querySelector('.stf-clabel > *');
+        const hex = el ? toHex(getComputedStyle(el).color) : '';
+        if (hex) {
+            this.style.setProperty('--c', hex);
+            this.querySelector('input').value = hex;
+        }
+    });
+}
+
+function renderLibrary() {
+    const $list = $('#stf-font-list');
+    if (!$list.length) return;
+    const s = S();
+    const items = s.fonts.map((f) => {
+        const use = usageOf(f.id);
+        const err = failed.get(f.id);
+        const ready = !err && (f.type === 'local' || faces.has(f.id));
+        const open = openFont === f.id;
+        const meta = TYPE_LABEL[f.type] + (f.size ? `，${fmtSize(f.size)}` : '');
+        let more = '';
+        if (open) {
+            const famEditable = f.type === 'css' || f.type === 'local';
+            more = `<div class="stf-fmore">
+                <div class="stf-fuse">${use.length ? `用在${esc(use.join('、'))}` : '还没有用在任何地方'}</div>
+                <label class="stf-field"><span>显示名称</span><input class="text_pole" data-f="name" value="${esc(f.name)}"></label>
+                ${famEditable ? `<label class="stf-field"><span>字体名</span><input class="text_pole" data-f="family" value="${esc(f.family)}"></label>` : ''}
+                ${f.url ? `<div class="stf-furl">${esc(f.url)}</div>` : ''}
+                <div class="stf-factions">
+                  <span class="stf-link danger" data-act="del">删除</span>
+                  <span class="stf-spacer"></span>
+                  ${f.type === 'file' ? '<div class="menu_button" data-act="replace">替换文件</div>' : ''}
+                  <div class="menu_button" data-act="save">保存</div>
+                </div></div>`;
+        }
+        return `<div class="stf-fitem${open ? ' open' : ''}" data-id="${esc(f.id)}">
+            <div class="stf-fhead" data-act="toggle" role="button" tabindex="0">
+              <span class="stf-fname">${esc(f.name)}</span>
+              ${use.length ? '<span class="stf-tag">使用中</span>' : ''}
+              <i class="fa-solid fa-chevron-down stf-fchev"></i>
+            </div>
+            ${err ? `<div class="stf-err">${esc(err)}</div>`
+        : ready ? `<div class="stf-fspec" style="font-family:${esc(stackOf(f.id))}">${SPECIMEN}</div>`
+            : '<div class="stf-fspec pending" data-act="specimen" role="button">轻点显示样张</div>'}
+            <div class="stf-fmeta">${esc(meta)}</div>
+            ${more}</div>`;
+    }).join('');
+    $list.html(items
+        ? `<div class="stf-glabel">已添加</div><div class="stf-group">${items}</div>`
+        : '<div class="stf-empty"><b>还没有字体</b><span>上传字体文件，或者粘贴一个字体链接。</span></div>');
+    $('.stf-tab[data-tab="library"] .stf-count').text(s.fonts.length ? String(s.fonts.length) : '');
+    const local = s.fonts.filter((f) => f.type === 'file');
+    const total = local.reduce((a, f) => a + (f.size || 0), 0);
+    $('#stf-storage').text(local.length ? `上传的 ${local.length} 个字体共 ${fmtSize(total)}，存在这个浏览器里，不会让酒馆设置文件变大。换设备要重新上传。` : '');
+}
+
+function layerSummary(L) {
+    const ids = layerFontRefs(L).filter(Boolean);
+    const fonts = [...new Set(ids)].map(fontName);
+    const nColor = Object.values(L.colors || {}).filter(Boolean).length;
+    const parts = [];
+    if (fonts.length) parts.push(`字体${L.mode === 'split' ? '（分区）' : ''} ${fonts.join('、')}`);
+    if (nColor) parts.push(`${nColor} 处颜色`);
+    return parts.join('；') || '还没设置任何项';
+}
+
+function renderBind() {
+    const $t = $('#stf-bind-themes');
+    if (!$t.length) return;
+    const s = S();
+    const th = currentTheme();
+    const ch = currentChar();
+    const row = (kind, key, L, label, cur) => `<div class="stf-brow" data-kind="${kind}" data-key="${esc(key)}">
+        <div class="stf-bmain" data-act="edit-layer" role="button" tabindex="0">
+          <div class="stf-bname">${esc(label)}${cur ? '<span class="stf-tag">当前</span>' : ''}</div>
+          <div class="stf-bsum">${esc(layerSummary(L))}</div></div>
+        <span class="stf-icon fa-solid fa-trash-can" data-act="del-layer" role="button" title="取消单独设置"></span></div>`;
+    const themes = Object.entries(s.layers.themes).map(([k, L]) => row('theme', k, L, k, k === th));
+    const chars = Object.entries(s.layers.chars).map(([k, L]) => row('char', k, L, `${k.startsWith('group:') ? '群聊 ' : ''}${L.name || k}`, k === ch?.key));
+    $t.html(themes.join('') || '<div class="stf-gempty">还没有主题单独设置。在「字体」或「颜色」页选中主题即可创建。</div>');
+    $('#stf-bind-chars').html(chars.join('') || '<div class="stf-gempty">还没有角色单独设置。打开聊天后，在「字体」或「颜色」页选中角色即可创建。</div>');
+}
+
+function switchTab(tab) {
+    currentTab = tab;
+    $('#stf-root .stf-tab').each(function () { $(this).toggleClass('active', this.dataset.tab === tab); });
+    $('#stf-root .stf-pane').each(function () { this.hidden = this.dataset.pane !== tab; });
+    $('#stf-shared').prop('hidden', !(tab === 'font' || tab === 'color'));
+    if (tab === 'font' || tab === 'color') renderStyle();
+    if (tab === 'library') renderLibrary();
+    if (tab === 'bind') renderBind();
+}
+
+function renderAll() {
+    renderStatus();
+    renderStyle();
+    renderLibrary();
+    renderBind();
+}
+
+// ───────────────────────── 事件 ─────────────────────────
+function bindEvents() {
+    const $r = $('#stf-root');
+
+    // 头部开关：不要触发抽屉展开/收起
+    $('#stf-enabled-wrap').on('click', (e) => e.stopPropagation());
+    $r.on('change', '#stf-enabled', function () {
+        S().enabled = this.checked;
+        save();
+        apply();
+    });
+
+    $r.on('click', '.stf-tab', function () { switchTab(this.dataset.tab); });
+    $r.on('click', '[data-goto]', function () { switchTab(this.dataset.goto); });
+    $r.on('keydown', '[role="button"]', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); this.click(); }
+    });
+
+    // —— 作用范围 ——
+    $r.on('click', '.stf-chip', function () {
+        edit.kind = this.dataset.layer;
+        edit.key = null;
+        qSplitOpen = false;
+        renderStyle();
+    });
+    $r.on('click', '#stf-create', () => {
+        targetLayer(true);
+        save();
+        apply();
+        renderStyle();
+        renderBind();
+    });
+    $r.on('click', '#stf-unbind', async () => {
+        const key = targetKey();
+        if (!key) return;
+        if (!await confirmBox(`取消 ${esc(layerLabel(edit.kind, key))} 的单独设置？<br><small>之后会沿用下一层。</small>`)) return;
+        delete bagOf(edit.kind)[key];
+        edit.key = null;
+        save();
+        apply();
+        renderStyle();
+        renderBind();
+    });
+
+    // —— 字体 ——
+    $r.on('click', '#stf-mode [data-mode]', function () {
+        const L = targetLayer();
+        if (!L) return;
+        L.mode = this.dataset.mode;
+        save();
+        apply();
+        renderFonts(L);
+    });
+    $r.on('change', '.stf-font-sel', function () {
+        const L = targetLayer();
+        if (!L) return;
+        L.fonts ??= {};
+        const area = this.dataset.area;
+        if (this.value) L.fonts[area] = this.value;
+        else delete L.fonts[area];
+        styleFontSelect(this);
+        save();
+        apply();
+    });
+
+    // —— 颜色 ——
+    $r.on('input', '.stf-color', function () {
+        const L = targetLayer();
+        if (!L) return;
+        const $row = $(this).closest('.stf-crow').addClass('is-set');
+        this.parentElement.style.setProperty('--c', this.value);
+        this.parentElement.removeAttribute('data-auto');
+        L.colors ??= {};
+        L.colors[$row.data('key')] = this.value;
+        apply();
+        save();
+    });
+    $r.on('click', '.stf-creset', function () {
+        const L = targetLayer();
+        if (!L) return;
+        delete L.colors?.[$(this).closest('.stf-crow').data('key')];
+        save();
+        apply();
+        renderColors(L);
+    });
+    $r.on('change', '#stf-qsplit', function () {
+        const L = targetLayer();
+        if (!L) return;
+        qSplitOpen = this.checked;
+        if (!this.checked) for (const k of Q_SUB) delete L.colors?.[k];
+        save();
+        apply();
+        renderColors(L);
+    });
+    $r.on('click', '#stf-colors-reset', async () => {
+        const L = targetLayer();
+        if (!L || !Object.keys(L.colors || {}).length) return;
+        if (!await confirmBox('清除这一层设置的所有颜色？')) return;
+        L.colors = {};
+        qSplitOpen = false;
+        save();
+        apply();
+        renderColors(L);
+    });
+
+    // —— 字体库 ——
+    const $drop = $('#stf-add-file');
+    $drop.on('click', () => $('#stf-file').val('').trigger('click'));
+    $drop.on('dragover', (e) => { e.preventDefault(); $drop.addClass('drag'); });
+    $drop.on('dragleave drop', () => $drop.removeClass('drag'));
+    $drop.on('drop', (e) => {
+        e.preventDefault();
+        const files = [...(e.originalEvent?.dataTransfer?.files || [])];
+        if (files.length) addFiles(files);
+    });
+    $r.on('change', '#stf-file', function () {
+        const files = [...(this.files || [])];
+        if (files.length) addFiles(files);
+    });
+    $r.on('click', '[data-open]', function () {
+        const which = this.dataset.open;
+        $r.find('.stf-form').each(function () { this.hidden = this.dataset.form !== which || !this.hidden; });
+        $r.find(`.stf-form[data-form="${which}"]:not([hidden]) input`).first().trigger('focus');
+    });
+    $r.on('click', '.stf-form [data-close]', function () { $(this).closest('.stf-form').prop('hidden', true); });
+    $r.on('click', '#stf-url-ok', async function () {
+        const $b = $(this);
+        if ($b.hasClass('stf-busy')) return;
+        $b.addClass('stf-busy').text('正在加载…');
+        try {
+            const ok = await addUrl($('#stf-url').val(), $('#stf-url-type').val(), $('#stf-url-family').val(), $('#stf-url-name').val());
+            if (ok) {
+                $('#stf-url, #stf-url-family, #stf-url-name').val('');
+                $b.closest('.stf-form').prop('hidden', true);
+            }
+        } finally { $b.removeClass('stf-busy').text('添加字体'); }
+    });
+    $r.on('click', '#stf-local-ok', function () {
+        if (addLocal($('#stf-local-family').val())) {
+            $('#stf-local-family').val('');
+            $(this).closest('.stf-form').prop('hidden', true);
+        }
+    });
+
+    $r.on('click', '.stf-fitem [data-act]', async function () {
+        const $item = $(this).closest('.stf-fitem');
+        const f = fontById($item.data('id'));
+        if (!f) return;
+        const act = this.dataset.act;
+        if (act === 'toggle' || act === 'specimen') {
+            if (act === 'toggle') openFont = openFont === f.id ? null : f.id;
+            failed.delete(f.id);
+            renderLibrary();
+            await ensureFont(f).catch(() => { });
+            renderLibrary();
+            return;
+        }
+        if (act === 'del') return deleteFont(f);
+        if (act === 'replace') { replaceTarget = f; $('#stf-file-replace').val('').trigger('click'); return; }
+        if (act === 'save') {
+            const name = String($item.find('[data-f="name"]').val() || '').trim();
+            const $fam = $item.find('[data-f="family"]');
+            if (name) f.name = name;
+            if ($fam.length && String($fam.val()).trim()) f.family = String($fam.val()).trim();
+            openFont = null;
+            save();
+            apply();
+            renderLibrary();
+            renderStyle();
+            toast('success', '已保存');
+        }
+    });
+    $r.on('change', '#stf-file-replace', function () {
+        const file = this.files?.[0];
+        if (file && replaceTarget) replaceFile(replaceTarget, file);
+        replaceTarget = null;
+    });
+
+    // —— 绑定 ——
+    $r.on('click', '[data-act="edit-layer"]', function () {
+        const $it = $(this).closest('.stf-brow');
+        edit.kind = $it.data('kind');
+        const key = String($it.attr('data-key'));
+        const curKey = edit.kind === 'theme' ? currentTheme() : currentChar()?.key;
+        edit.key = key === curKey ? null : key;
+        qSplitOpen = false;
+        switchTab('font');
+    });
+    $r.on('click', '[data-act="del-layer"]', async function () {
+        const $it = $(this).closest('.stf-brow');
+        const kind = $it.data('kind');
+        const key = String($it.attr('data-key'));
+        if (!await confirmBox(`取消 ${esc(layerLabel(kind, key))} 的单独设置？`)) return;
+        delete bagOf(kind)[key];
+        if (edit.kind === kind && edit.key === key) edit.key = null;
+        save();
+        apply();
+        renderBind();
+        renderStyle();
+    });
+}
+
+// ───────────────────────── 主题 / 角色切换 ─────────────────────────
+let lastTheme = '';
+let lastChar = '';
+
+function onContextChange() {
+    const th = currentTheme();
+    const ch = currentChar();
+    const changed = th !== lastTheme || (ch?.key || '') !== lastChar;
+    lastTheme = th;
+    lastChar = ch?.key || '';
+    const L = ch && S().layers.chars[ch.key];
+    if (L && ch.name && L.name !== ch.name) { L.name = ch.name; save(); }
+    apply();
+    if (changed) {
+        renderStyle();
+        renderBind();
+    }
+}
+
+// ───────────────────────── 启动 ─────────────────────────
+function init() {
+    S();
+    captureDefaults();
+    const $host = $('#extensions_settings2').length ? $('#extensions_settings2') : $('#extensions_settings');
+    $host.append(PANEL_HTML);
+    bindEvents();
+    $('#stf-enabled').prop('checked', S().enabled);
+    lastTheme = currentTheme();
+    lastChar = currentChar()?.key || '';
+    apply();
+    renderAll();
+
+    const c = getCtx();
+    const et = c.eventTypes || c.event_types || {};
+    if (et.CHAT_CHANGED) c.eventSource.on(et.CHAT_CHANGED, onContextChange);
+    if (et.SETTINGS_UPDATED) c.eventSource.on(et.SETTINGS_UPDATED, () => { if (currentTheme() !== lastTheme) onContextChange(); });
+    $(document).on('change', '#themes', () => setTimeout(onContextChange, 50));
+    setInterval(() => { if (currentTheme() !== lastTheme) onContextChange(); }, 2000);
+}
+
+jQuery(() => {
+    try { init(); } catch (e) { console.error(LOG, '初始化失败', e); }
+});
