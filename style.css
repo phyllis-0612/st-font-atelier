@@ -183,6 +183,54 @@
 #stf-root .stf-swatch:focus-within { outline: 2px solid var(--stf-accent); outline-offset: 2px; }
 #stf-root .stf-toggle-row { justify-content: space-between; color: var(--stf-muted); font-size: .9em; }
 
+/* ── 头像 ── */
+#stf-root .stf-avchips { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; }
+#stf-root .stf-avchips::-webkit-scrollbar { display: none; }
+#stf-root .stf-avchip {
+    position: relative; flex: none; display: flex; align-items: center; gap: 7px; max-width: 42%;
+    padding: 3px 13px 3px 3px; border-radius: 999px; border: 1px solid var(--stf-hair2);
+    cursor: pointer; user-select: none; transition: background .15s, border-color .15s;
+}
+#stf-root .stf-avchip img, #stf-root .stf-avall {
+    flex: none; width: 28px; height: 28px; border-radius: 50%; object-fit: cover; object-position: 50% 20%;
+    background: var(--stf-hair);
+}
+#stf-root .stf-avall { display: flex; align-items: center; justify-content: center; font-size: .72em; color: var(--stf-muted); }
+#stf-root .stf-avname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#stf-root .stf-avchip.active { border-color: var(--stf-accent); background: var(--stf-accent-soft); }
+#stf-root .stf-avchip.dim { opacity: .55; }
+#stf-root .stf-avchip.has { padding-right: 20px; }
+#stf-root .stf-avchip.has::after {
+    content: ''; position: absolute; right: 9px; top: 50%; width: 5px; height: 5px; margin-top: -2.5px;
+    border-radius: 50%; background: var(--stf-accent);
+}
+
+#stf-root .stf-avstage {
+    display: flex; align-items: flex-end; justify-content: center; gap: 22px;
+    padding: 18px 12px 12px; border-radius: 12px; background: var(--stf-surface);
+}
+#stf-root .stf-avside { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+#stf-root .stf-avside small { color: var(--stf-muted); font-size: .76em; }
+#stf-root .stf-avsrc, #stf-root .stf-avbox { position: relative; overflow: hidden; touch-action: none; cursor: grab; }
+#stf-root .stf-avsrc.dragging, #stf-root .stf-avbox.dragging { cursor: grabbing; }
+#stf-root .stf-avsrc { border-radius: 4px; }
+#stf-root .stf-avsrc img, #stf-root .stf-avbox img {
+    display: block; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; border-radius: 0; max-width: none;
+    pointer-events: none; user-select: none; -webkit-user-drag: none;
+}
+#stf-root .stf-avframe {
+    position: absolute; box-sizing: border-box; border: 2px solid var(--stf-accent); border-radius: 2px;
+    box-shadow: 0 0 0 999px rgba(0, 0, 0, .55); pointer-events: none;
+}
+#stf-root .stf-avbox { box-shadow: 0 0 0 1px var(--stf-hair2), 0 8px 24px rgba(0, 0, 0, .3); background: var(--stf-hair); }
+#stf-root .stf-avcap { display: flex; align-items: baseline; justify-content: center; gap: 8px; margin: -2px 0 0; }
+#stf-root .stf-avcap span { color: var(--stf-muted); font-size: .82em; }
+
+#stf-root .stf-srow { display: flex; align-items: center; gap: 12px; min-height: 46px; margin: 0; padding: 0 14px; }
+#stf-root .stf-srow > span { flex: none; }
+#stf-root .stf-srow input[type="range"] { flex: 1; min-width: 0; margin: 0; accent-color: var(--stf-accent); }
+#stf-root .stf-srow output { flex: none; width: 4.2em; text-align: right; color: var(--stf-muted); font-size: .84em; font-variant-numeric: tabular-nums; }
+
 /* ── 字体库 ── */
 #stf-root .stf-drop {
     display: flex; align-items: center; gap: 14px; padding: 16px; cursor: pointer;

@@ -105,6 +105,8 @@ function S() {
     s.layers.global ??= newLayer();
     s.layers.themes ??= {};
     s.layers.chars ??= {};
+    s.avatars ??= {};
+    s.avatars.items ??= {};
     return s;
 }
 const fontById = (id) => S().fonts.find((f) => f.id === id);
@@ -278,7 +280,6 @@ let DEF_MAIN = '"Noto Sans", "Noto Color Emoji", sans-serif';
 let DEF_MONO = '"Noto Sans Mono", "Courier New", Consolas, monospace';
 let styleEl = null;
 let lastCSS = null;
-let quoteObserver = null;
 
 function captureDefaults() {
     const cs = getComputedStyle(document.documentElement);
@@ -325,24 +326,94 @@ function tagQuotes(root) {
     });
 }
 
-function setQuoteObserver(on) {
-    if (on && !quoteObserver) {
-        const chat = document.getElementById('chat');
-        if (!chat) return;
-        tagQuotes(chat);
-        quoteObserver = new MutationObserver((muts) => {
+// ───────────────────────── 头像 ─────────────────────────
+const AV_IMG = '#chat .mes .avatar img';
+const AV_DEFAULT = { x: 50, y: 50, z: 1 };
+const clampNum = (v, lo, hi, d) => { v = Number(v); return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : d; };
+const normAv = (v) => ({ x: clampNum(v?.x, 0, 100, 50), y: clampNum(v?.y, 0, 100, 50), z: clampNum(v?.z, 1, 4, 1) });
+
+/** 从头像地址得到稳定的键：char:文件名 / persona:文件名 */
+function avatarKey(src) {
+    if (!src) return null;
+    try {
+        const u = new URL(src, location.href);
+        const file = u.searchParams.get('file');
+        const type = u.searchParams.get('type');
+        if (file) return `${type === 'persona' ? 'persona' : 'char'}:${file}`;
+        const parts = decodeURIComponent(u.pathname).split('/').filter(Boolean);
+        const name = parts.pop();
+        if (!name) return null;
+        const folder = parts.pop() || '';
+        return `${/user/i.test(folder) ? 'persona' : 'char'}:${name}`;
+    } catch { return null; }
+}
+
+function avatarName(key) {
+    const c = getCtx();
+    const [type, ...rest] = String(key).split(':');
+    const file = rest.join(':');
+    if (type === 'persona') return c.powerUserSettings?.personas?.[file] || file.replace(/\.[^.]+$/, '');
+    return (c.characters || []).find((ch) => ch.avatar === file)?.name || file.replace(/\.[^.]+$/, '');
+}
+
+function tagAvatars(root) {
+    if (!root?.querySelectorAll) return;
+    const imgs = root.matches?.('.avatar img') ? [root] : root.querySelectorAll('.avatar img');
+    imgs.forEach((img) => {
+        if (!img.closest('#chat .mes')) return;
+        const k = avatarKey(img.getAttribute('src'));
+        if (k && img.dataset.stfAv !== k) img.dataset.stfAv = k;
+    });
+}
+
+function avatarCSS() {
+    const A = S().avatars;
+    let css = '';
+    const rule = (imgSel, boxSel, v) => {
+        const { x, y, z } = normAv(v);
+        css += `${imgSel}{object-fit:cover !important;object-position:${x}% ${y}% !important;transform-origin:${x}% ${y}%;transform:${z > 1 ? `scale(${z})` : 'none'}}\n`;
+        if (z > 1) css += `${boxSel}{overflow:hidden}\n`;
+    };
+    if (A.all) rule(AV_IMG, '#chat .mes .avatar', A.all);
+    for (const [k, v] of Object.entries(A.items)) {
+        const attr = `[data-stf-av="${cssStr(k)}"]`;
+        rule(`${AV_IMG}${attr}`, `#chat .mes .avatar:has(img${attr})`, v);
+    }
+    return css;
+}
+
+// ───────────────────────── 聊天区监听（引号分类、头像标记）─────────────────────────
+let chatObserver = null;
+const watch = { q: false, av: false };
+
+function setChatObserver(q, av) {
+    watch.q = q;
+    watch.av = av;
+    const on = q || av;
+    const chat = document.getElementById('chat');
+    if (on && chat) {
+        if (q) tagQuotes(chat);
+        if (av) tagAvatars(chat);
+    }
+    if (on && !chatObserver && chat) {
+        chatObserver = new MutationObserver((muts) => {
             for (const m of muts) {
+                if (m.type === 'attributes') {
+                    if (watch.av && m.target.tagName === 'IMG') tagAvatars(m.target);
+                    continue;
+                }
                 for (const n of m.addedNodes) {
                     if (n.nodeType !== 1) continue;
-                    if (n.tagName === 'Q') tagQuotes(n.parentNode);
-                    else tagQuotes(n);
+                    const root = n.tagName === 'Q' ? n.parentNode : n;
+                    if (watch.q) tagQuotes(root);
+                    if (watch.av) tagAvatars(root);
                 }
             }
         });
-        quoteObserver.observe(chat, { childList: true, subtree: true });
-    } else if (!on && quoteObserver) {
-        quoteObserver.disconnect();
-        quoteObserver = null;
+        chatObserver.observe(chat, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+    } else if (!on && chatObserver) {
+        chatObserver.disconnect();
+        chatObserver = null;
     }
 }
 
@@ -352,7 +423,7 @@ function apply() {
     let eff = { fonts: {}, colors: {} };
     if (s.enabled) {
         eff = resolve(activeLayers().map((x) => x.L));
-        css = buildCSS(eff);
+        css = buildCSS(eff) + avatarCSS();
         for (const id of new Set(Object.values(eff.fonts))) {
             const f = fontById(id);
             if (f) ensureFont(f);
@@ -367,7 +438,8 @@ function apply() {
         styleEl.textContent = css;
         lastCSS = css;
     }
-    setQuoteObserver(s.enabled && Q_SUB.some((k) => eff.colors[k]));
+    const A = s.avatars;
+    setChatObserver(s.enabled && Q_SUB.some((k) => eff.colors[k]), s.enabled && (!!A.all || Object.keys(A.items).length > 0));
     renderStatus();
 }
 
@@ -703,6 +775,7 @@ const PANEL_HTML = `
         <nav class="stf-tabs">
           <div class="stf-tab active" data-tab="font">字体</div>
           <div class="stf-tab" data-tab="color">颜色</div>
+          <div class="stf-tab" data-tab="avatar">头像</div>
           <div class="stf-tab" data-tab="library">字体库<span class="stf-count"></span></div>
           <div class="stf-tab" data-tab="bind">绑定</div>
         </nav>
@@ -726,6 +799,11 @@ const PANEL_HTML = `
             </section>
           </div>
         </div>
+
+        <section class="stf-pane" data-pane="avatar" hidden>
+          <div class="stf-avchips" id="stf-avchips"></div>
+          <div id="stf-aved"></div>
+        </section>
 
         <section class="stf-pane" data-pane="library" hidden>
           <div class="stf-drop" id="stf-add-file" role="button" tabindex="0">
@@ -1022,12 +1100,189 @@ function renderBind() {
     $('#stf-bind-chars').html(chars.join('') || '<div class="stf-gempty">还没有角色单独设置。打开聊天后，在「字体」或「颜色」页选中角色即可创建。</div>');
 }
 
+// ───────────────────────── 头像界面 ─────────────────────────
+let avSel = null;          // 'all' 或头像键
+let avGeo = null;          // 当前编辑器的几何参数
+let avDrag = null;
+let avPending = null;
+
+function thumbUrl(key) {
+    const [t, ...r] = String(key).split(':');
+    return `/thumbnail?type=${t === 'persona' ? 'persona' : 'avatar'}&file=${encodeURIComponent(r.join(':'))}`;
+}
+
+function chatAvatars() {
+    const chat = document.getElementById('chat');
+    if (!chat) return [];
+    tagAvatars(chat);
+    const map = new Map();
+    chat.querySelectorAll('.mes .avatar img[data-stf-av]').forEach((img) => {
+        const k = img.dataset.stfAv;
+        if (!map.has(k)) map.set(k, { key: k, src: img.currentSrc || img.src, img });
+    });
+    return [...map.values()];
+}
+
+/** 当前选中项的生效值（单独调整 > 全部头像 > 默认） */
+function curAv() {
+    const A = S().avatars;
+    if (avSel === 'all') return normAv(A.all || AV_DEFAULT);
+    return normAv(A.items[avSel] || A.all || AV_DEFAULT);
+}
+
+/** 头像框尺寸 w×h、原图尺寸 nw×nh 下，原图中可见的区域 */
+function avGeom(v, w, h, nw, nh) {
+    const { x, y, z } = normAv(v);
+    const sc = Math.max(w / nw, h / nh);
+    const ox = nw * sc - w, oy = nh * sc - h;
+    const fx = x / 100, fy = y / 100;
+    return {
+        sc, ox, oy,
+        left: (ox * fx + fx * w * (1 - 1 / z)) / sc,
+        top: (oy * fy + fy * h * (1 - 1 / z)) / sc,
+        width: w / z / sc,
+        height: h / z / sc,
+    };
+}
+
+const avImgStyle = (v) => {
+    const { x, y, z } = normAv(v);
+    return `object-fit:cover;object-position:${x}% ${y}%;transform-origin:${x}% ${y}%;transform:scale(${z})`;
+};
+
+function renderAvatar() {
+    const $chips = $('#stf-avchips');
+    if (!$chips.length) return;
+    const A = S().avatars;
+    const list = chatAvatars();
+    const present = new Set(list.map((a) => a.key));
+    const saved = Object.keys(A.items).filter((k) => !present.has(k)).map((k) => ({ key: k, src: thumbUrl(k), saved: true }));
+    const all = [...list, ...saved];
+    if (!avSel || (avSel !== 'all' && !all.some((a) => a.key === avSel))) avSel = list[0]?.key || 'all';
+
+    $chips.html(
+        `<div class="stf-avchip${avSel === 'all' ? ' active' : ''}${A.all ? ' has' : ''}" data-av="all" role="button" tabindex="0">
+            <span class="stf-avall"><i class="fa-solid fa-users"></i></span><span class="stf-avname">全部头像</span></div>`
+        + all.map((a) => `<div class="stf-avchip${avSel === a.key ? ' active' : ''}${A.items[a.key] ? ' has' : ''}${a.saved ? ' dim' : ''}" data-av="${esc(a.key)}" role="button" tabindex="0" title="${a.saved ? '不在当前聊天里' : ''}">
+            <img src="${esc(a.src)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'"><span class="stf-avname">${esc(avatarName(a.key))}</span></div>`).join(''),
+    );
+
+    const ref = avSel === 'all' ? list[0] : all.find((a) => a.key === avSel);
+    const $ed = $('#stf-aved');
+    if (!ref) {
+        $ed.html(`<div class="stf-empty"><b>当前聊天里没有显示头像</b><span>打开一个聊天，或者换一个会显示头像的主题，再回来调整。${A.all ? '' : ''}</span></div>`);
+        avGeo = null;
+        return;
+    }
+    // 头像框的真实尺寸与形状，取自聊天里的头像
+    let w = 100, h = 100, radius = '10%';
+    const refImg = ref.img || list[0]?.img;
+    if (refImg) {
+        const r = refImg.closest('.avatar')?.getBoundingClientRect();
+        if (r?.width > 4 && r?.height > 4) { w = r.width; h = r.height; }
+        const br = getComputedStyle(refImg).borderRadius;
+        if (br) radius = br.includes('%') ? br : `${Math.min(parseFloat(br) / Math.min(w, h) * 100, 50) || 0}%`;
+    }
+    avGeo = { w, h, radius, nw: 0, nh: 0, ds: 1, kb: 1 };
+
+    const entry = avSel === 'all' ? A.all : A.items[avSel];
+    $ed.html(`
+        <div class="stf-avstage">
+          <div class="stf-avside">
+            <div class="stf-avsrc" title="拖动取景框"><img src="${esc(ref.src)}" alt="" draggable="false"><div class="stf-avframe"></div></div>
+            <small>原图</small>
+          </div>
+          <div class="stf-avside">
+            <div class="stf-avbox" title="拖动图片"><img src="${esc(ref.src)}" alt="" draggable="false"></div>
+            <small>聊天里的样子</small>
+          </div>
+        </div>
+        <p class="stf-avcap"><b>${avSel === 'all' ? '全部头像' : esc(avatarName(avSel))}</b><span id="stf-avdesc"></span></p>
+        <div class="stf-group">
+          <label class="stf-srow"><span>左右</span><input type="range" min="0" max="100" step="1" data-k="x"><output data-o="x"></output></label>
+          <label class="stf-srow"><span>上下</span><input type="range" min="0" max="100" step="1" data-k="y"><output data-o="y"></output></label>
+          <label class="stf-srow"><span>放大</span><input type="range" min="1" max="3" step="0.05" data-k="z"><output data-o="z"></output></label>
+        </div>
+        <p class="stf-note">拖动左边的取景框，或者直接拖右边的头像。${avSel === 'all' ? '没单独调整过的头像都用这里的位置。' : '只影响这一个头像，在所有聊天里都生效。'}
+          <span class="stf-link danger" id="stf-av-reset"${entry ? '' : ' hidden'}>${avSel === 'all' ? '恢复主题默认' : '取消单独调整'}</span></p>`);
+    const src = $ed.find('.stf-avsrc img')[0];
+    if (src.complete && src.naturalWidth) layoutAv();
+    else src.addEventListener('load', layoutAv, { once: true });
+    updateAvControls();
+}
+
+/** 根据原图尺寸摆放取景框和结果框 */
+function layoutAv() {
+    const $ed = $('#stf-aved');
+    const src = $ed.find('.stf-avsrc img')[0];
+    if (!src?.naturalWidth || !avGeo) return;
+    const { w, h, radius } = avGeo;
+    const nw = src.naturalWidth, nh = src.naturalHeight;
+    const MAXW = 140, MAXH = 180;
+    const ds = Math.min(MAXW / nw, MAXH / nh);
+    const kb = Math.min(MAXW / w, MAXH / h);
+    Object.assign(avGeo, { nw, nh, ds, kb });
+    $ed.find('.stf-avsrc').css({ width: nw * ds, height: nh * ds });
+    $ed.find('.stf-avbox').css({ width: w * kb, height: h * kb, borderRadius: radius });
+    updateAvPreview();
+}
+
+function updateAvPreview() {
+    if (!avGeo?.nw) return;
+    const v = curAv();
+    const { w, h, nw, nh, ds } = avGeo;
+    const g = avGeom(v, w, h, nw, nh);
+    $('#stf-aved .stf-avframe').css({ left: g.left * ds, top: g.top * ds, width: g.width * ds, height: g.height * ds });
+    $('#stf-aved .stf-avbox img').attr('style', avImgStyle(v));
+}
+
+function updateAvControls() {
+    const v = curAv();
+    const A = S().avatars;
+    const entry = avSel === 'all' ? A.all : A.items[avSel];
+    const $ed = $('#stf-aved');
+    for (const k of ['x', 'y', 'z']) {
+        const $in = $ed.find(`input[data-k="${k}"]`);
+        if (document.activeElement !== $in[0]) $in.val(v[k]);
+    }
+    const pos = (n, lo, hi) => (Math.abs(n - 50) < 1 ? '居中' : n < 50 ? `${lo} ${Math.round(50 - n)}` : `${hi} ${Math.round(n - 50)}`);
+    $ed.find('[data-o="x"]').text(pos(v.x, '偏左', '偏右'));
+    $ed.find('[data-o="y"]').text(pos(v.y, '偏上', '偏下'));
+    $ed.find('[data-o="z"]').text(`${v.z.toFixed(2)}×`);
+    $('#stf-avdesc').text(avSel === 'all'
+        ? (entry ? '已设置' : '主题默认')
+        : entry ? '已单独调整' : A.all ? '沿用「全部头像」' : '还没调整');
+    $('#stf-av-reset').prop('hidden', !entry);
+    $(`#stf-avchips .stf-avchip[data-av="${CSS.escape(avSel)}"]`).toggleClass('has', !!entry);
+    updateAvPreview();
+}
+
+function setAv(patch) {
+    const A = S().avatars;
+    const v = normAv({ ...curAv(), ...patch });
+    v.x = Math.round(v.x * 10) / 10;
+    v.y = Math.round(v.y * 10) / 10;
+    v.z = Math.round(v.z * 100) / 100;
+    if (avSel === 'all') A.all = v;
+    else A.items[avSel] = v;
+    save();
+    apply();
+    updateAvControls();
+}
+
+function scheduleAv(patch) {
+    const first = !avPending;
+    avPending = { ...(avPending || {}), ...patch };
+    if (first) requestAnimationFrame(() => { const p = avPending; avPending = null; if (p) setAv(p); });
+}
+
 function switchTab(tab) {
     currentTab = tab;
     $('#stf-root .stf-tab').each(function () { $(this).toggleClass('active', this.dataset.tab === tab); });
     $('#stf-root .stf-pane').each(function () { this.hidden = this.dataset.pane !== tab; });
     $('#stf-shared').prop('hidden', !(tab === 'font' || tab === 'color'));
     if (tab === 'font' || tab === 'color') renderStyle();
+    if (tab === 'avatar') renderAvatar();
     if (tab === 'library') renderLibrary();
     if (tab === 'bind') renderBind();
 }
@@ -1142,6 +1397,53 @@ function bindEvents() {
         save();
         apply();
         renderColors(L);
+    });
+
+    // —— 头像 ——
+    $r.on('click', '.stf-avchip', function () {
+        avSel = this.dataset.av;
+        renderAvatar();
+    });
+    $r.on('input', '.stf-srow input', function () { setAv({ [this.dataset.k]: Number(this.value) }); });
+    $r.on('click', '#stf-av-reset', () => {
+        const A = S().avatars;
+        if (avSel === 'all') A.all = null;
+        else delete A.items[avSel];
+        save();
+        apply();
+        updateAvControls();
+    });
+    $r.on('pointerdown', '.stf-avsrc, .stf-avbox', function (e) {
+        if (!avGeo?.nw) return;
+        e.preventDefault();
+        this.setPointerCapture?.(e.pointerId);
+        avDrag = { id: e.pointerId, x0: e.clientX, y0: e.clientY, v0: curAv(), src: this.classList.contains('stf-avsrc') };
+        $(this).addClass('dragging');
+    });
+    $r.on('pointermove', '.stf-avsrc, .stf-avbox', (e) => {
+        if (!avDrag || e.pointerId !== avDrag.id) return;
+        const { w, h, nw, nh, ds, kb } = avGeo;
+        const { v0 } = avDrag;
+        const z = v0.z;
+        const g = avGeom(v0, w, h, nw, nh);
+        const dx = e.clientX - avDrag.x0, dy = e.clientY - avDrag.y0;
+        const patch = {};
+        if (avDrag.src) {
+            // 拖取景框：框跟着手指走
+            const denX = g.ox + w * (1 - 1 / z), denY = g.oy + h * (1 - 1 / z);
+            if (denX > 0.5) patch.x = v0.x + (dx / ds) * g.sc / denX * 100;
+            if (denY > 0.5) patch.y = v0.y + (dy / ds) * g.sc / denY * 100;
+        } else {
+            // 拖结果图：图片跟着手指走
+            const denX = z * g.ox + (z - 1) * w, denY = z * g.oy + (z - 1) * h;
+            if (denX > 0.5) patch.x = v0.x - (dx / kb) / denX * 100;
+            if (denY > 0.5) patch.y = v0.y - (dy / kb) / denY * 100;
+        }
+        if (Object.keys(patch).length) scheduleAv(patch);
+    });
+    $r.on('pointerup pointercancel', '.stf-avsrc, .stf-avbox', function () {
+        avDrag = null;
+        $(this).removeClass('dragging');
     });
 
     // —— 字体库 ——
@@ -1279,6 +1581,7 @@ function onContextChange() {
     if (changed) {
         renderStyle();
         renderBind();
+        if (isTab('avatar')) setTimeout(renderAvatar, 400);
     }
 }
 
