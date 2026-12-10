@@ -295,25 +295,78 @@ function stackOf(id, mono = false) {
     return `"${cssStr(f.family)}", ${fallback}`;
 }
 
+// 有些美化会用很强的选择器（如 html body #sheld#sheld #chat …）加 !important 锁定字体和颜色。
+// 给字笺的每条规则前面加一串永远成立的 :not(#…)，把优先级抬到主题够不着的高度。
+const BOOST = ':root' + Array.from({ length: 8 }, (_, i) => `:not(#stf-b${i})`).join('');
+
+/** 按顶层逗号拆分选择器（忽略括号和引号里的逗号） */
+function splitSelectors(list) {
+    const out = [];
+    let depth = 0, quote = '', cur = '';
+    for (const ch of list) {
+        if (quote) { if (ch === quote) quote = ''; cur += ch; continue; }
+        if (ch === '"' || ch === "'") quote = ch;
+        else if (ch === '(' || ch === '[') depth++;
+        else if (ch === ')' || ch === ']') depth--;
+        else if (ch === ',' && depth === 0) { out.push(cur.trim()); cur = ''; continue; }
+        cur += ch;
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
+}
+const boost = (list) => splitSelectors(list)
+    .map((sel) => (sel.startsWith(':root') ? BOOST + sel.slice(5) : `${BOOST} ${sel}`))
+    .join(',');
+
+// 主题自己定义的字体变量（如华夫饼的 --wf-font-family），一并替换
+let themeVarSig = '';
+let themeVars = { main: [], mono: [] };
+function scanThemeFontVars() {
+    const styles = [...document.querySelectorAll('style')].filter((st) => st.id !== 'stf-style' && !st.dataset.stf);
+    const sig = styles.map((st) => st.textContent.length).join(',');
+    if (sig === themeVarSig) return themeVars;
+    themeVarSig = sig;
+    const main = new Set(), mono = new Set();
+    for (const st of styles) {
+        for (const m of st.textContent.matchAll(/(--[\w-]*font[\w-]*)\s*:/gi)) {
+            const n = m[1];
+            if (/^--(mainFontFamily|monoFontFamily)$/.test(n)) continue;
+            if (/size|weight|scale|style|smooth|feature|variant|stretch|colou?r|spacing|height|width|display/i.test(n)) continue;
+            (/mono|code/i.test(n) ? mono : main).add(n);
+        }
+    }
+    themeVars = { main: [...main], mono: [...mono] };
+    return themeVars;
+}
+
 function buildCSS(eff) {
     let css = '';
     const { fonts, colors } = eff;
+    const tv = scanThemeFontVars();
     const ui = fonts.ui && fonts.ui !== '__default' ? stackOf(fonts.ui) : null;
-    if (ui) css += `:root{--mainFontFamily:${ui} !important}body{font-family:${ui} !important}\n`;
+    if (ui) {
+        const vars = ['--mainFontFamily', ...tv.main].map((n) => `${n}:${ui} !important`).join(';');
+        css += `${BOOST}{${vars}}\n`;
+        css += `${boost('body, select, textarea:not(#customCSS), input:not([type="range"]):not([type="color"]):not([type="checkbox"]):not([type="radio"]), .options-content')}{font-family:${ui} !important}\n`;
+    }
     for (const area of ['chat', 'name', 'input', 'reasoning']) {
         const v = fonts[area];
         if (!v) continue;
         if (v === '__default' && !ui) continue; // 本来就是默认
         const stack = stackOf(v);
-        if (stack) css += `${FONT_RULES[area]}{font-family:${stack} !important}\n`;
+        if (stack) css += `${boost(FONT_RULES[area])}{font-family:${stack} !important}\n`;
     }
     if (fonts.code && fonts.code !== '__default') {
         const stack = stackOf(fonts.code, true);
-        if (stack) css += `:root{--monoFontFamily:${stack} !important}\n`;
+        if (stack) {
+            const vars = ['--monoFontFamily', ...tv.mono].map((n) => `${n}:${stack} !important`).join(';');
+            css += `${BOOST}{${vars}}\n`;
+            css += `${boost(`${C} code, ${C} pre, ${P} code`)}{font-family:${stack} !important}\n`;
+        }
     }
     for (const [k, sel] of COLOR_RULES) {
         const c = colors[k];
-        if (c && isColor(c)) css += `${sel}{color:${c}}\n`;
+        if (c && isColor(c)) css += `${boost(sel)}{color:${c}}\n`;
     }
     return css;
 }
@@ -371,8 +424,8 @@ function avatarCSS() {
     let css = '';
     const rule = (imgSel, boxSel, v) => {
         const { x, y, z } = normAv(v);
-        css += `${imgSel}{object-fit:cover !important;object-position:${x}% ${y}% !important;transform-origin:${x}% ${y}%;transform:${z > 1 ? `scale(${z})` : 'none'}}\n`;
-        if (z > 1) css += `${boxSel}{overflow:hidden}\n`;
+        css += `${boost(imgSel)}{object-fit:cover !important;object-position:${x}% ${y}% !important;transform-origin:${x}% ${y}% !important;transform:${z > 1 ? `scale(${z})` : 'none'} !important}\n`;
+        if (z > 1) css += `${boost(boxSel)}{overflow:hidden !important}\n`;
     };
     if (A.all) rule(AV_IMG, '#chat .mes .avatar', A.all);
     for (const [k, v] of Object.entries(A.items)) {
