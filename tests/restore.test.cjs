@@ -12,8 +12,11 @@ function fixture({ failures = 0, saved = true, slow = false } = {}) {
     const settings = { fonts: [font], layers: { global: { fonts: { all: 'a' }, colors: {} } } };
     const styles = [];
     const events = {};
+    const handlers = {};
+    const saves = [];
     const stats = { loads: 0, scans: 0, chatScans: 0, writes: 0, polls: 0 };
     const ctx = {
+        saveSettingsDebounced() { saves.push(structuredClone(this.extensionSettings[key])); },
         extensionSettings: saved ? { [key]: settings } : {},
         eventTypes: Object.fromEntries(['APP_READY', 'CHAT_CHANGED', 'SETTINGS_LOADED', 'SETTINGS_UPDATED'].map(k => [k, k])),
         eventSource: { on(name, fn) { events[name] = fn; } },
@@ -46,8 +49,8 @@ function fixture({ failures = 0, saved = true, slow = false } = {}) {
             };
         },
     };
-    const jq = { length: 0, val: () => 'Demo', append() {}, on() {}, prop() {}, toggleClass() {}, html() {} };
-    const api = vm.runInNewContext(code + '\n({ apply, init, ensureFont, unloadFont, failed })', {
+    const jq = { length: 0, val: () => 'Demo', append() {}, on(type, selector, fn) { handlers[type + ' ' + selector] = fn; }, prop() {}, toggleClass() {}, html() {} };
+    const api = vm.runInNewContext(code + '\n({ apply, init, ensureFont, unloadFont, failed, editFont, idb })', {
         document, SillyTavern: { getContext: () => ctx }, getComputedStyle: () => ({ getPropertyValue: () => '' }),
         $: () => jq, jQuery() {}, console: { warn() {} }, FontFace: class {},
         MutationObserver: class {
@@ -58,7 +61,8 @@ function fixture({ failures = 0, saved = true, slow = false } = {}) {
         setInterval() { stats.polls++; }, setTimeout: fn => setImmediate(fn), clearTimeout: clearImmediate,
         requestAnimationFrame: fn => setImmediate(fn),
     });
-    return { api, settings, ctx, events, stats, styles, document, font, observers };
+    const select = (value, area = 'all') => handlers['change .stf-font-sel'].call({ dataset: { area }, style: {}, value });
+    return { api, settings, ctx, events, stats, styles, document, font, observers, select, saves, handlers };
 }
 
 test('saved CSS recovers after one failed load without opening the library', async () => {
@@ -82,6 +86,8 @@ test('permanent failure stops after one retry, even on repeated chat events', as
 test('disabling during backoff cancels the retry', async () => {
     const { api, settings, stats } = fixture({ failures: 1 });
     api.init();
+    await tick();
+    assert.equal(stats.loads, 1);
     settings.enabled = false;
     api.apply();
     await tick();
@@ -195,4 +201,104 @@ test('a valid unicode-range outside the probe text is kept', async () => {
     await tick();
     assert.equal(api.failed.size, 0);
     assert.equal(styles.filter(el => el.dataset.stf === 'a').length, 1);
+});
+
+test('switch A → B → A with matching family names, then reopen the saved settings', async () => {
+    const { api, settings, font, select, saves, styles } = fixture();
+    settings.fonts.push({ ...font, id: 'b', name: 'B', css: '@import url("/b.css");' });
+    api.init();
+    await tick();
+    const mounted = () => styles.map(el => el.dataset.stf).filter(Boolean);
+    select('b');
+    await tick();
+    assert.deepEqual(mounted(), ['b']);
+    select('a');
+    await tick();
+    assert.deepEqual(mounted(), ['a']);
+    assert.deepEqual(saves.map(s => s.layers.global.fonts.all), ['b', 'a']);
+    const reopened = fixture({ saved: false });
+    reopened.ctx.extensionSettings[key] = saves.at(-1);
+    reopened.api.init();
+    await tick();
+    assert.deepEqual(reopened.styles.map(el => el.dataset.stf).filter(Boolean), ['a']);
+});
+
+test('switching during a slow import detaches the old sheet before the next load', async () => {
+    const { api, settings, font, select, styles } = fixture({ slow: true });
+    settings.fonts.push({ ...font, id: 'b', name: 'B', css: '@import url("/b.css");' });
+    api.init();
+    const first = styles.find(el => el.dataset.stf === 'a');
+    select('b');
+    assert.equal(first.isConnected, false);
+    first.onload?.();
+    await tick();
+    assert.deepEqual(styles.map(el => el.dataset.stf).filter(Boolean), ['b']);
+});
+
+test('changing a single area preserves the old font while another area still needs it', async () => {
+    const { api, settings, font, select, styles, stats } = fixture();
+    settings.fonts.push({ ...font, id: 'b', family: 'B', css: '@import url("/b.css");' });
+    settings.layers.global = { mode: 'split', fonts: { chat: 'a', ui: 'a' }, colors: {} };
+    api.init();
+    await tick();
+    select('b', 'chat');
+    await tick();
+    assert.deepEqual(styles.map(el => el.dataset.stf).filter(Boolean), ['a', 'b']);
+    select('b', 'ui');
+    await tick();
+    assert.deepEqual(styles.map(el => el.dataset.stf).filter(Boolean), ['b']);
+    assert.equal(stats.loads, 2);
+});
+
+test('replacing the CSS in place updates the family and keeps the binding and custom name', async () => {
+    const { api, font, document, styles, settings } = fixture();
+    api.init();
+    await tick();
+    const css = '@font-face {font-family: "New Font";src: url(/new.woff2)}';
+    await api.editFont(font, '手写', 'A', css);
+    api.apply();
+    await tick();
+    assert.equal(font.family, 'New Font');
+    assert.equal(font.name, '手写');
+    assert.equal(settings.layers.global.fonts.all, 'a');
+    assert.match(document.getElementById('stf-style').textContent, /font-family:"New Font"/);
+    assert.deepEqual(styles.filter(el => el.dataset.stf).map(el => el.textContent), [css]);
+});
+
+test('an invalid replacement or ambiguous family preserves the existing entry', async () => {
+    const { api, font } = fixture();
+    const original = { ...font };
+    const css = '@font-face{font-family:B;src:url(b)}@font-face{font-family:C;src:url(c)}';
+    await assert.rejects(api.editFont(font, 'new', 'A', 'body{}'));
+    await assert.rejects(api.editFont(font, 'new', 'A', css));
+    assert.deepEqual(font, original);
+    await api.editFont(font, 'new', 'C', css);
+    assert.equal(font.family, 'C');
+});
+
+test('an old indexedDB read completing last cannot remount a superseded sheet', async () => {
+    const { api, font, settings, styles, select } = fixture();
+    settings.fonts.push({ ...font, id: 'b', name: 'B', css: '@import url("/b.css");' });
+    font.cssInIdb = true;
+    let finish;
+    api.idb.get = () => new Promise(resolve => { finish = resolve; });
+    api.init();
+    select('b');
+    await tick();
+    finish('@import url("/old.css");');
+    await tick();
+    assert.deepEqual(styles.map(el => el.dataset.stf).filter(Boolean), ['b']);
+});
+
+test('same-name library previews cannot override the selected CSS', async () => {
+    const { api, settings, font, styles, select } = fixture();
+    const other = { ...font, id: 'b', name: 'B', css: '@import url("/b.css");' };
+    settings.fonts.push(other);
+    settings.layers.global.fonts = {};
+    api.init();
+    await api.ensureFont(other);
+    select('a');
+    await tick();
+    assert.equal(await api.ensureFont(other), null);
+    assert.deepEqual(styles.map(el => el.dataset.stf).filter(Boolean), ['a']);
 });

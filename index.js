@@ -195,27 +195,34 @@ const idb = (() => {
 })();
 
 // ───────────────────────── 字体加载 ─────────────────────────
-const faces = new Map();   // id -> Promise<FontFace | HTMLLinkElement | null>
+const faces = new Map();   // id -> { promise, sheet?, cancelled?, cancelWait? }
 const failed = new Map();  // id -> 错误信息（本次会话内不再自动重试）
+let activeFontIds = new Set();
+const activeFamilies = new Set();
 
-async function loadFont(f, restoring = false) {
+async function loadFont(f, restoring = false, job = {}) {
     if (f.type === 'file') {
         const buf = await idb.get(f.id);
+        if (job.cancelled) return null;
         if (!buf) throw new Error('这个浏览器里没有该字体文件，请点编辑→替换文件重新上传');
         const face = new FontFace(f.family, buf, { display: 'swap' });
         await face.load();
+        if (job.cancelled) return null;
         document.fonts.add(face);
         return face;
     }
     if (f.type === 'url') {
         const face = new FontFace(f.family, `url("${f.url.replace(/"/g, '%22')}")`, { display: 'swap' });
         await face.load();
+        if (job.cancelled) return null;
         document.fonts.add(face);
         return face;
     }
     if (f.type === 'css') {
         const link = await new Promise((res, rej) => {
             const l = document.createElement('link');
+            job.sheet = l;
+            job.cancelWait = () => res(null);
             l.rel = 'stylesheet';
             l.href = f.url;
             l.dataset.stf = f.id;
@@ -223,13 +230,16 @@ async function loadFont(f, restoring = false) {
             l.onerror = () => { l.remove(); rej(new Error('样式表加载失败')); };
             document.head.append(l);
         });
+        if (job.cancelled) return null;
         document.fonts.load(`16px "${cssStr(f.family)}"`, '字Aa').catch(() => { });
         return link;
     }
     if (f.type === 'csstext') {
         const css = f.cssInIdb ? await idb.get(f.id) : f.css;
+        if (job.cancelled) return null;
         if (!css) throw new Error('这个浏览器里没有这段 CSS，请点编辑重新粘贴，或删除后重新添加');
         const el = document.createElement('style');
+        job.sheet = el;
         el.dataset.stf = f.id;
         el.textContent = css;
         // 远程样式仍在下载时不能把它当作空 CSS 删除。普通 @font-face 不需要等 load。
@@ -240,11 +250,16 @@ async function loadFont(f, restoring = false) {
                 res(settled);
             };
             const timer = setTimeout(() => finish(false), 15000);
+            job.cancelWait = () => finish(false);
             el.onload = el.onerror = () => finish(true);
         });
         document.head.append(el);
         // 已保存的慢速 @import 留给浏览器继续加载；新增时仍要校验字体名。
-        if (ready && !(await ready) && restoring) return el;
+        if (ready) {
+            const settled = await ready;
+            if (job.cancelled) return null;
+            if (!settled && restoring) return el;
+        }
         let got = [];
         try { got = await document.fonts.load(`16px "${cssStr(f.family)}"`, '字Aa'); } catch {
             el.remove();
@@ -260,24 +275,32 @@ async function loadFont(f, restoring = false) {
     return null; // local：系统字体无需加载
 }
 
+// 同名字体的样张不能盖掉当前选择，切换到该条目后再挂载。
+function conflictsWithActive(f) {
+    if (activeFontIds.has(f.id) || !['css', 'csstext'].includes(f.type)) return false;
+    return activeFamilies.has(f.family.toLowerCase());
+}
+
 function ensureFont(f, active = false) {
-    if (faces.has(f.id)) return faces.get(f.id);
+    if (!active && conflictsWithActive(f)) {
+        toast('info', '正在使用同名字体，请在字体页切换后查看样张');
+        return Promise.resolve(null);
+    }
+    if (faces.has(f.id)) return faces.get(f.id).promise;
     if (failed.has(f.id)) return Promise.resolve(null);
-    const p = loadFont(f, active).catch(async (err) => {
+    const job = {};
+    const p = loadFont(f, active, job).catch(async (err) => {
+        if (job.cancelled) return null;
         // 只给仍在使用的网络字体一次重试机会。等待期间共用同一 Promise。
         if (!active || !['css', 'csstext', 'url'].includes(f.type)) throw err;
         await new Promise((resolve) => setTimeout(resolve, 1200));
-        if (faces.get(f.id) !== p) return null;
-        const s = S();
-        if (!s.enabled || !Object.values(resolve(activeLayers().map((x) => x.L)).fonts).includes(f.id)) {
-            faces.delete(f.id);
-            return null;
-        }
-        return loadFont(f, true);
+        if (job.cancelled || !activeFontIds.has(f.id)) return null;
+        return loadFont(f, true, job);
     });
-    faces.set(f.id, p);
+    job.promise = p;
+    faces.set(f.id, job);
     p.catch((e) => {
-        if (faces.get(f.id) !== p) return;
+        if (faces.get(f.id) !== job) return;
         faces.delete(f.id);
         const msg = e?.message || String(e);
         failed.set(f.id, msg);
@@ -289,12 +312,15 @@ function ensureFont(f, active = false) {
 }
 
 function unloadFont(id) {
-    const p = faces.get(id);
+    const job = faces.get(id);
     faces.delete(id);
     failed.delete(id);
-    p?.then((x) => {
+    if (!job) return;
+    job.cancelled = true;
+    job.cancelWait?.();
+    job.sheet?.remove();
+    job.promise.then((x) => {
         if (x instanceof FontFace) document.fonts.delete(x);
-        else x?.remove?.();
     }).catch(() => { });
 }
 
@@ -496,11 +522,24 @@ function apply() {
     if (s.enabled) {
         eff = resolve(activeLayers().map((x) => x.L));
         css = buildCSS(eff) + avatarCSS();
-        for (const id of new Set(Object.values(eff.fonts))) {
-            const f = fontById(id);
-            if (f) ensureFont(f, true);
+    }
+    // 同名 @font-face 由样式表顺序决定。先撤下不再使用的旧字体，再挂载新字体。
+    const next = new Set(Object.values(eff.fonts));
+    const selected = [...next].map(fontById).filter(Boolean);
+    const changed = next.size !== activeFontIds.size
+        || selected.some((f) => !activeFontIds.has(f.id) || !activeFamilies.has(f.family.toLowerCase()));
+    for (const id of activeFontIds) {
+        if (!next.has(id)) unloadFont(id);
+    }
+    activeFontIds = next;
+    if (changed) {
+        activeFamilies.clear();
+        for (const f of selected) activeFamilies.add(f.family.toLowerCase());
+        for (const f of s.fonts) {
+            if (faces.has(f.id) && conflictsWithActive(f)) unloadFont(f.id);
         }
     }
+    for (const f of selected) ensureFont(f, true);
     if (!styleEl) {
         styleEl = document.createElement('style');
         styleEl.id = 'stf-style';
@@ -609,7 +648,8 @@ async function addUrl(url, typeHint, familyHint, name) {
     const f = { id, name: (name || '').trim() || (type === 'css' ? family : fileName || '链接字体'), type, url, family, added: Date.now() };
     try {
         const loaded = await loadFont(f);
-        faces.set(id, Promise.resolve(loaded));
+        if (conflictsWithActive(f)) loaded.remove();
+        else faces.set(id, { promise: Promise.resolve(loaded), sheet: type === 'css' ? loaded : null });
     } catch (e) {
         toast('error', `加载失败：${e?.message || e}。链接可能失效，或者对方不允许跨域使用`);
         return false;
@@ -663,6 +703,26 @@ async function storeCss(f, css) {
     }
 }
 
+async function editFont(f, name, family, text) {
+    const oldFamily = f.family;
+    const changedCss = text !== undefined && text !== f.css;
+    if (changedCss) {
+        const css = extractFontCss(text);
+        if (!css) throw new Error('CSS 里没有 @font-face 或 @import，请检查粘贴内容');
+        if (family === oldFamily) {
+            const families = await detectFamilies(css);
+            if (families.length && !families.includes(oldFamily)) {
+                if (families.length > 1) throw new Error('新 CSS 含多个字体，请填写要使用的字体名');
+                family = families[0];
+            }
+        }
+        await storeCss(f, css);
+    }
+    if (name) f.name = name === oldFamily ? family : name;
+    f.family = family;
+    if (changedCss || family !== oldFamily) unloadFont(f.id);
+}
+
 async function addCssText(text, familyHint, name) {
     const css = extractFontCss(text);
     if (!css) { toast('warning', '没有找到 @font-face、@import 或 <link>，请粘贴字体的 CSS'); return false; }
@@ -674,7 +734,8 @@ async function addCssText(text, familyHint, name) {
     try {
         await storeCss(f, css);
         const el = await loadFont(f);
-        faces.set(id, Promise.resolve(el));
+        if (conflictsWithActive(f)) el.remove();
+        else faces.set(id, { promise: Promise.resolve(el), sheet: el });
     } catch (e) {
         if (f.cssInIdb) idb.del(id).catch(() => { });
         toast('error', `加载失败：${e?.message || e}`);
@@ -1417,8 +1478,10 @@ function bindEvents() {
         if (!L) return;
         L.fonts ??= {};
         const area = this.dataset.area;
-        if (this.value) L.fonts[area] = this.value;
-        else delete L.fonts[area];
+        if (this.value) {
+            L.fonts[area] = this.value;
+            failed.delete(this.value);
+        } else delete L.fonts[area];
         styleFontSelect(this);
         save();
         apply();
@@ -1580,18 +1643,14 @@ function bindEvents() {
         if (act === 'save') {
             const name = String($item.find('[data-f="name"]').val() || '').trim();
             const $fam = $item.find('[data-f="family"]');
-            if (name) f.name = name;
-            const oldFamily = f.family;
-            if ($fam.length && String($fam.val()).trim()) f.family = String($fam.val()).trim();
+            const family = String($fam.val() || '').trim() || f.family;
             const $css = $item.find('[data-f="css"]');
-            let reload = f.family !== oldFamily && f.type === 'csstext';
-            if ($css.length && String($css.val()) !== f.css) {
-                const css = extractFontCss($css.val());
-                if (!css) { toast('warning', 'CSS 里没有 @font-face、@import 或 <link>'); return; }
-                await storeCss(f, css);
-                reload = true;
+            try {
+                await editFont(f, name, family, $css.length ? String($css.val()) : undefined);
+            } catch (e) {
+                toast('warning', e?.message || String(e));
+                return;
             }
-            if (reload) unloadFont(f.id);
             openFont = null;
             save();
             apply();
@@ -1679,9 +1738,9 @@ function watchTheme() {
                 const id = node.dataset?.stf;
                 if (!id || node.isConnected) continue;
                 // 主题清理掉已挂载的字体时才清缓存，跳过主动卸载和加载失败的节点。
-                const pending = faces.get(id);
-                pending?.then((loaded) => {
-                    if (loaded !== node || node.isConnected || faces.get(id) !== pending) return;
+                const job = faces.get(id);
+                job?.promise.then((loaded) => {
+                    if (loaded !== node || node.isConnected || faces.get(id) !== job) return;
                     faces.delete(id);
                     refresh();
                 }).catch(() => { });
