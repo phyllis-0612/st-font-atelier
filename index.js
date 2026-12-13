@@ -198,7 +198,7 @@ const idb = (() => {
 const faces = new Map();   // id -> Promise<FontFace | HTMLLinkElement | null>
 const failed = new Map();  // id -> 错误信息（本次会话内不再自动重试）
 
-async function loadFont(f) {
+async function loadFont(f, restoring = false) {
     if (f.type === 'file') {
         const buf = await idb.get(f.id);
         if (!buf) throw new Error('这个浏览器里没有该字体文件，请点编辑→替换文件重新上传');
@@ -232,15 +232,26 @@ async function loadFont(f) {
         const el = document.createElement('style');
         el.dataset.stf = f.id;
         el.textContent = css;
-        const ready = new Promise((res) => { el.onload = res; el.onerror = res; setTimeout(res, 15000); });
+        // 远程样式仍在下载时不能把它当作空 CSS 删除。普通 @font-face 不需要等 load。
+        const ready = /@import/i.test(css) && new Promise((res) => {
+            const finish = (settled) => {
+                clearTimeout(timer);
+                el.onload = el.onerror = null;
+                res(settled);
+            };
+            const timer = setTimeout(() => finish(false), 15000);
+            el.onload = el.onerror = () => finish(true);
+        });
         document.head.append(el);
-        if (/@import/i.test(css)) await ready;
+        // 已保存的慢速 @import 留给浏览器继续加载；新增时仍要校验字体名。
+        if (ready && !(await ready) && restoring) return el;
         let got = [];
         try { got = await document.fonts.load(`16px "${cssStr(f.family)}"`, '字Aa'); } catch {
             el.remove();
             throw new Error('字体文件下载失败，检查 CSS 里的链接');
         }
-        if (!got.length) {
+        // 分片字体可能不含试读的三个字符，但仍有可用的 @font-face。
+        if (!got.length && ![...document.fonts].some((face) => face.family.replace(/^['"]|['"]$/g, '') === f.family)) {
             el.remove();
             throw new Error(`CSS 里没有找到字体「${f.family}」，检查字体名是否和 font-family 一致`);
         }
@@ -249,12 +260,24 @@ async function loadFont(f) {
     return null; // local：系统字体无需加载
 }
 
-function ensureFont(f) {
+function ensureFont(f, active = false) {
     if (faces.has(f.id)) return faces.get(f.id);
     if (failed.has(f.id)) return Promise.resolve(null);
-    const p = loadFont(f);
+    const p = loadFont(f, active).catch(async (err) => {
+        // 只给仍在使用的网络字体一次重试机会。等待期间共用同一 Promise。
+        if (!active || !['css', 'csstext', 'url'].includes(f.type)) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        if (faces.get(f.id) !== p) return null;
+        const s = S();
+        if (!s.enabled || !Object.values(resolve(activeLayers().map((x) => x.L)).fonts).includes(f.id)) {
+            faces.delete(f.id);
+            return null;
+        }
+        return loadFont(f, true);
+    });
     faces.set(f.id, p);
     p.catch((e) => {
+        if (faces.get(f.id) !== p) return;
         faces.delete(f.id);
         const msg = e?.message || String(e);
         failed.set(f.id, msg);
@@ -319,13 +342,10 @@ const boost = (list) => splitSelectors(list)
     .join(',');
 
 // 主题自己定义的字体变量（如华夫饼的 --wf-font-family），一并替换
-let themeVarSig = '';
-let themeVars = { main: [], mono: [] };
+let themeVars = null;
 function scanThemeFontVars() {
+    if (themeVars) return themeVars;
     const styles = [...document.querySelectorAll('style')].filter((st) => st.id !== 'stf-style' && !st.dataset.stf);
-    const sig = styles.map((st) => st.textContent.length).join(',');
-    if (sig === themeVarSig) return themeVars;
-    themeVarSig = sig;
     const main = new Set(), mono = new Set();
     for (const st of styles) {
         for (const m of st.textContent.matchAll(/(--[\w-]*font[\w-]*)\s*:/gi)) {
@@ -342,10 +362,9 @@ function scanThemeFontVars() {
 function buildCSS(eff) {
     let css = '';
     const { fonts, colors } = eff;
-    const tv = scanThemeFontVars();
     const ui = fonts.ui && fonts.ui !== '__default' ? stackOf(fonts.ui) : null;
     if (ui) {
-        const vars = ['--mainFontFamily', ...tv.main].map((n) => `${n}:${ui} !important`).join(';');
+        const vars = ['--mainFontFamily', ...scanThemeFontVars().main].map((n) => `${n}:${ui} !important`).join(';');
         css += `${BOOST}{${vars}}\n`;
         css += `${boost('body, select, textarea:not(#customCSS), input:not([type="range"]):not([type="color"]):not([type="checkbox"]):not([type="radio"]), .options-content')}{font-family:${ui} !important}\n`;
     }
@@ -359,7 +378,7 @@ function buildCSS(eff) {
     if (fonts.code && fonts.code !== '__default') {
         const stack = stackOf(fonts.code, true);
         if (stack) {
-            const vars = ['--monoFontFamily', ...tv.mono].map((n) => `${n}:${stack} !important`).join(';');
+            const vars = ['--monoFontFamily', ...scanThemeFontVars().mono].map((n) => `${n}:${stack} !important`).join(';');
             css += `${BOOST}{${vars}}\n`;
             css += `${boost(`${C} code, ${C} pre, ${P} code`)}{font-family:${stack} !important}\n`;
         }
@@ -373,9 +392,11 @@ function buildCSS(eff) {
 
 function tagQuotes(root) {
     if (!root?.querySelectorAll) return;
-    root.querySelectorAll('q:not([data-stf-q])').forEach((q) => {
+    const quotes = root.tagName === 'Q' ? [root] : root.querySelectorAll('q');
+    quotes.forEach((q) => {
         const ch = (q.textContent || '').trim()[0];
-        q.dataset.stfQ = Q_MAP[ch] || 'other';
+        const kind = Q_MAP[ch] || 'other';
+        if (q.dataset.stfQ !== kind) q.dataset.stfQ = kind;
     });
 }
 
@@ -437,37 +458,35 @@ function avatarCSS() {
 
 // ───────────────────────── 聊天区监听（引号分类、头像标记）─────────────────────────
 let chatObserver = null;
-const watch = { q: false, av: false };
+const watch = { chat: null, q: false, av: false };
 
 function setChatObserver(q, av) {
-    watch.q = q;
-    watch.av = av;
     const on = q || av;
-    const chat = document.getElementById('chat');
-    if (on && chat) {
-        if (q) tagQuotes(chat);
-        if (av) tagAvatars(chat);
-    }
-    if (on && !chatObserver && chat) {
+    const chat = on ? document.getElementById('chat') : null;
+    if (watch.chat === chat && watch.q === q && watch.av === av) return;
+    chatObserver?.disconnect();
+    chatObserver = null;
+    if (chat) {
+        if (q && (!watch.q || watch.chat !== chat)) tagQuotes(chat);
+        if (av && (!watch.av || watch.chat !== chat)) tagAvatars(chat);
         chatObserver = new MutationObserver((muts) => {
             for (const m of muts) {
                 if (m.type === 'attributes') {
-                    if (watch.av && m.target.tagName === 'IMG') tagAvatars(m.target);
+                    if (av && m.target.tagName === 'IMG') tagAvatars(m.target);
                     continue;
                 }
                 for (const n of m.addedNodes) {
                     if (n.nodeType !== 1) continue;
-                    const root = n.tagName === 'Q' ? n.parentNode : n;
-                    if (watch.q) tagQuotes(root);
-                    if (watch.av) tagAvatars(root);
+                    if (q) tagQuotes(n);
+                    if (av) tagAvatars(n);
                 }
             }
         });
-        chatObserver.observe(chat, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
-    } else if (!on && chatObserver) {
-        chatObserver.disconnect();
-        chatObserver = null;
+        const options = { childList: true, subtree: true };
+        if (av) Object.assign(options, { attributes: true, attributeFilter: ['src'] });
+        chatObserver.observe(chat, options);
     }
+    Object.assign(watch, { chat, q, av });
 }
 
 function apply() {
@@ -479,20 +498,20 @@ function apply() {
         css = buildCSS(eff) + avatarCSS();
         for (const id of new Set(Object.values(eff.fonts))) {
             const f = fontById(id);
-            if (f) ensureFont(f);
+            if (f) ensureFont(f, true);
         }
     }
     if (!styleEl) {
         styleEl = document.createElement('style');
         styleEl.id = 'stf-style';
-        document.head.append(styleEl);
     }
     if (css !== lastCSS) {
         styleEl.textContent = css;
         lastCSS = css;
     }
+    if (!styleEl.isConnected && css) document.head.append(styleEl);
     const A = s.avatars;
-    setChatObserver(s.enabled && Q_SUB.some((k) => eff.colors[k]), s.enabled && (!!A.all || Object.keys(A.items).length > 0));
+    setChatObserver(s.enabled && Q_SUB.some((k) => eff.colors[k]), s.enabled && Object.keys(A.items).length > 0);
     renderStatus();
 }
 
@@ -1340,13 +1359,6 @@ function switchTab(tab) {
     if (tab === 'bind') renderBind();
 }
 
-function renderAll() {
-    renderStatus();
-    renderStyle();
-    renderLibrary();
-    renderBind();
-}
-
 // ───────────────────────── 事件 ─────────────────────────
 function bindEvents() {
     const $r = $('#stf-root');
@@ -1622,20 +1634,73 @@ function bindEvents() {
 let lastTheme = '';
 let lastChar = '';
 
-function onContextChange() {
+function onContextChange(refreshPanel = false) {
     const th = currentTheme();
     const ch = currentChar();
     const changed = th !== lastTheme || (ch?.key || '') !== lastChar;
+    if (th !== lastTheme) themeVars = null;
     lastTheme = th;
     lastChar = ch?.key || '';
     const L = ch && S().layers.chars[ch.key];
     if (L && ch.name && L.name !== ch.name) { L.name = ch.name; save(); }
     apply();
-    if (changed) {
+    if (changed || refreshPanel) {
         renderStyle();
         renderBind();
         if (isTab('avatar')) setTimeout(renderAvatar, 400);
     }
+    if (refreshPanel) {
+        $('#stf-enabled').prop('checked', S().enabled);
+        renderLibrary();
+    }
+}
+
+// 酒馆重载同名主题、编辑自定义 CSS 时，可能只替换 #custom-style 的内容。
+// 只监听 head 的直接子节点和该样式表，不监听聊天正文，也不写回主题原文。
+function watchTheme() {
+    let custom = null;
+    let timer;
+    const refresh = () => {
+        themeVars = null;
+        clearTimeout(timer);
+        timer = setTimeout(onContextChange, 100);
+    };
+    const cssObserver = new MutationObserver(refresh);
+    const bindCustom = () => {
+        cssObserver.disconnect();
+        custom = document.getElementById('custom-style');
+        if (custom) cssObserver.observe(custom, { childList: true, characterData: true, subtree: true });
+    };
+    bindCustom();
+    new MutationObserver((records) => {
+        let changed = false;
+        for (const record of records) {
+            for (const node of record.removedNodes) {
+                const id = node.dataset?.stf;
+                if (!id || node.isConnected) continue;
+                // 主题清理掉已挂载的字体时才清缓存，跳过主动卸载和加载失败的节点。
+                const pending = faces.get(id);
+                pending?.then((loaded) => {
+                    if (loaded !== node || node.isConnected || faces.get(id) !== pending) return;
+                    faces.delete(id);
+                    refresh();
+                }).catch(() => { });
+            }
+            for (const node of [...record.addedNodes, ...record.removedNodes]) {
+                if (node.id === 'custom-style') {
+                    changed = true;
+                } else if (node === styleEl) {
+                    if (!node.isConnected && lastCSS) changed = true;
+                } else if (node.tagName === 'STYLE' && !node.dataset.stf && /--[\w-]*font/i.test(node.textContent)) {
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            if (custom !== document.getElementById('custom-style')) bindCustom();
+            refresh();
+        }
+    }).observe(document.head, { childList: true });
 }
 
 // ───────────────────────── 启动 ─────────────────────────
@@ -1645,18 +1710,26 @@ function init() {
     const $host = $('#extensions_settings2').length ? $('#extensions_settings2') : $('#extensions_settings');
     $host.append(PANEL_HTML);
     bindEvents();
-    $('#stf-enabled').prop('checked', S().enabled);
-    lastTheme = currentTheme();
-    lastChar = currentChar()?.key || '';
-    apply();
-    renderAll();
+    onContextChange(true);
 
     const c = getCtx();
     const et = c.eventTypes || c.event_types || {};
-    if (et.CHAT_CHANGED) c.eventSource.on(et.CHAT_CHANGED, onContextChange);
-    if (et.SETTINGS_UPDATED) c.eventSource.on(et.SETTINGS_UPDATED, () => { if (currentTheme() !== lastTheme) onContextChange(); });
+    watchTheme();
+    let lastSettings = S();
+    const restore = (force = false) => {
+        const changed = force || getCtx().extensionSettings[MODULE] !== lastSettings;
+        lastSettings = S();
+        if (changed) themeVars = null;
+        onContextChange(changed);
+    };
+    if (et.SETTINGS_LOADED) c.eventSource.on(et.SETTINGS_LOADED, () => restore(true));
+    if (et.APP_READY) c.eventSource.on(et.APP_READY, () => restore());
+    if (et.CHAT_CHANGED) c.eventSource.on(et.CHAT_CHANGED, () => onContextChange());
+    if (et.SETTINGS_UPDATED) c.eventSource.on(et.SETTINGS_UPDATED, () => {
+        if (getCtx().extensionSettings[MODULE] !== lastSettings) restore();
+        else if (currentTheme() !== lastTheme) onContextChange();
+    });
     $(document).on('change', '#themes', () => setTimeout(onContextChange, 50));
-    setInterval(() => { if (currentTheme() !== lastTheme) onContextChange(); }, 2000);
 }
 
 jQuery(() => {
